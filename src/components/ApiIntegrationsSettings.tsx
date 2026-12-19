@@ -68,11 +68,17 @@ export const ApiIntegrationsSettings: React.FC<ApiIntegrationsSettingsProps> = (
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Modal state
-  const [modalProvider, setModalProvider] = useState<CredentialProviderId | null>(null);
+  const [modalProvider, setModalProvider] = useState<
+    Extract<CredentialProviderId, 'openrouter' | 'elevenlabs'> | null
+  >(null);
 
   // Test & feedback state
-  const [testingProvider, setTestingProvider] = useState<CredentialProviderId | null>(null);
-  const [removingProvider, setRemovingProvider] = useState<CredentialProviderId | null>(null);
+  const [testingProvider, setTestingProvider] = useState<
+    Extract<CredentialProviderId, 'openrouter' | 'elevenlabs'> | null
+  >(null);
+  const [removingProvider, setRemovingProvider] = useState<
+    Extract<CredentialProviderId, 'openrouter' | 'elevenlabs'> | null
+  >(null);
   const [feedback, setFeedback] = useState<{
     provider: CredentialProviderId | 'prefs';
     ok: boolean;
@@ -180,7 +186,7 @@ export const ApiIntegrationsSettings: React.FC<ApiIntegrationsSettingsProps> = (
     };
   }, []);
 
-  const handleTest = async (provider: CredentialProviderId) => {
+  const handleTest = async (provider: Extract<CredentialProviderId, 'openrouter' | 'elevenlabs'>) => {
     setTestingProvider(provider);
     setFeedback(null);
     try {
@@ -206,7 +212,7 @@ export const ApiIntegrationsSettings: React.FC<ApiIntegrationsSettingsProps> = (
     }
   };
 
-  const handleRemove = async (provider: CredentialProviderId) => {
+  const handleRemove = async (provider: Extract<CredentialProviderId, 'openrouter' | 'elevenlabs'>) => {
     setRemovingProvider(provider);
     setFeedback(null);
     try {

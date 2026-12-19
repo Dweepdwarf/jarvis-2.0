@@ -19,7 +19,7 @@ import {
   updateProject,
   upsertConversationTurn,
   upsertUserPreference,
-} from '../db/memoryEngine.ts';
+} from '../db/hybridMemoryEngine.ts';
 import { parseStructuredModelOutput, type ChatHistoryItem } from './chatHelpers.ts';
 import {
   credentialVault,
@@ -35,6 +35,16 @@ import {
   selectMatchingProject,
 } from './memoryHelpers.ts';
 import {
+  analyzeUserIntent,
+  buildAdaptivePersonalityInstruction,
+  buildAgentCollaborationPlan,
+  buildGoalPlan,
+  buildSelfAwarenessInstruction,
+  buildSelfAwarenessSnapshot,
+  buildTransparencyBlock,
+  runQualityReview,
+} from './intelligenceEngine.ts';
+import {
   buildModelRoutingPlan,
   classifyPromptTask,
 } from './modelManager.ts';
@@ -43,13 +53,19 @@ import {
   streamOpenRouterCompletion,
   type OpenRouterUsageSnapshot,
 } from './openRouterService.ts';
+import { listTasksForScope } from './taskManager.ts';
 import type {
+  AgentCollaborationPlan,
+  ClientSituationalState,
   EmotionAnalysis,
   EmotionKey,
+  GoalPlan,
   MemoryCategory,
   MemoryItem,
   MemoryTableName,
   PendingSensitiveMemory,
+  QualityReview,
+  TransparencyBlock,
 } from '../types/jarvis.ts';
 
 export type SpecialisedAgentName =
@@ -100,22 +116,22 @@ function buildJarvisSystemInstruction(options: {
   agentInstruction: string;
   emotionInstruction: string;
   memoryContextBlock: string;
+  selfAwarenessInstruction?: string;
+  collaborationInstruction?: string;
+  goalInstruction?: string;
+  personalityInstruction?: string;
   jsonOutput: boolean;
   viaVoice?: boolean;
 }): string {
   const parts = [
-    'You are JARVIS, a calm, mature, concise, capable personal AI desktop companion powered via OpenRouter.',
-    'Answer clearly, helpfully, and accurately without hype or excessive fluff.',
-    'Keep replies well-structured and appropriately concise for a desktop companion chat interface unless the user asks for depth.',
+    options.personalityInstruction ||
+      'You are JARVIS, a calm, articulate, intelligent personal AI desktop companion powered via OpenRouter.',
     'You understand English, Hindi, and Hindi-English code-switching naturally; reply in the user’s language.',
-    'Be honest about your current capabilities: text chat and reasoning run through OpenRouter using the user’s configured model and API key; browser voice uses local speech recognition paired with ElevenLabs (when configured) or local browser TTS; the 22-state Emotional Intelligence Engine governs tone and the 3D sphere; persistent multi-system memory (short-term, personal, project continuity, knowledge, and optional emotional context) is backed by Google Cloud SQL PostgreSQL when signed in. Background OS wake-word while closed, camera vision, hand gestures, Gmail, WhatsApp, calendar, browser control, and Windows desktop automation are not yet connected.',
   ];
 
-  if (options.viaVoice) {
-    parts.push(
-      'Voice conversation mode: reply in 1–3 crisp, natural spoken sentences suitable for speech synthesis. Avoid markdown, bullet lists, and filler.',
-    );
-  }
+  if (options.selfAwarenessInstruction) parts.push(options.selfAwarenessInstruction);
+  if (options.collaborationInstruction) parts.push(options.collaborationInstruction);
+  if (options.goalInstruction) parts.push(options.goalInstruction);
   if (options.agentInstruction) parts.push(options.agentInstruction);
   if (options.emotionInstruction) parts.push(options.emotionInstruction);
   if (options.memoryContextBlock) parts.push(options.memoryContextBlock);
@@ -159,6 +175,7 @@ export interface OrchestratorRequest {
   viaVoice?: boolean;
   language?: string;
   stream?: boolean;
+  clientState?: Partial<ClientSituationalState>;
   signal?: AbortSignal;
   onDelta?: (delta: string) => void;
   onMeta?: (meta: { task: TaskCategory; agent: SpecialisedAgentName; model: string }) => void;
@@ -182,6 +199,10 @@ export interface OrchestratorResponse {
   projectResumed?: { id: string; name: string; versionNumber: number } | null;
   conflictsDetected?: number;
   memoryStatus: 'active' | 'disabled' | 'unauthenticated' | 'error';
+  collaboration?: AgentCollaborationPlan;
+  goalPlan?: GoalPlan;
+  qualityReview?: QualityReview;
+  transparency?: TransparencyBlock;
 }
 
 export interface OrchestratorError {
@@ -250,10 +271,23 @@ export async function orchestrateJarvisTurn(
   const task = classifyPromptTask(req.prompt, req.viaVoice);
   const routing = buildModelRoutingPlan(task, prefs);
   const agent = selectAgentForTask(task);
+  const intent = analyzeUserIntent(req.prompt);
+  const collaboration = buildAgentCollaborationPlan(req.prompt, task, agent.name);
+  const goalPlan = buildGoalPlan(req.prompt, collaboration, intent);
+  const scopeTasks = listTasksForScope(req.scopeKey);
+  const elevenLabsConfigured = Boolean(credentialVault.getSecret(req.scopeKey, 'elevenlabs'));
+  const selfSnapshot = buildSelfAwarenessSnapshot({
+    openRouterConfigured: true,
+    connectedModel: routing.primary,
+    fallbackModel: routing.fallback,
+    elevenLabsConfigured,
+    clientState: req.clientState,
+    tasks: scopeTasks,
+  });
 
   req.onMeta?.({ task, agent: agent.name, model: routing.primary });
 
-  // Step 3: Intelligent Multi-System Retrieval from Google Cloud SQL
+  // Step 3: Intelligent Multi-System Retrieval (Local SQLite / Neon PostgreSQL)
   let userRecord: Awaited<ReturnType<typeof getOrCreateUser>> | null = null;
   let memoryStatus: 'active' | 'disabled' | 'unauthenticated' | 'error' = 'unauthenticated';
   const memoriesUsed: Array<{ id: string; title: string; category: MemoryCategory }> = [];
@@ -444,14 +478,40 @@ export async function orchestrateJarvisTurn(
     }
   }
 
-  // Step 4: Build prompt with agent framing + emotional intelligence
+  // Step 4: Build prompt with adaptive personality, live self-awareness, collaboration, goal plan & emotion
   const emotionInstruction = buildEmotionSystemInstruction(req.currentEmotion, null);
   const isStreaming = Boolean(req.stream && req.onDelta);
+  const personalityInstruction = buildAdaptivePersonalityInstruction({
+    viaVoice: req.viaVoice,
+    isBroadGoal: intent.isBroadGoal,
+    userEmotion: req.currentEmotion,
+  });
+  const selfAwarenessInstruction = buildSelfAwarenessInstruction(selfSnapshot);
+  const collaborationInstruction = collaboration.multiAgent
+    ? `Central Orchestration Plan (${collaboration.coordinationReason}):\n${collaboration.collaborators
+        .map((c) => `- ${c.agent}: ${c.role} (needs: ${c.inputNeeded})`)
+        .join('\n')}\nGuard: ${collaboration.conflictGuard}\nMerge these perspectives into ONE cohesive response as JARVIS.`
+    : '';
+  const goalInstruction = goalPlan
+    ? `Goal-Directed Mode (${goalPlan.category.replace(/_/g, ' ')}): ${
+        goalPlan.essentialQuestions.length > 0
+          ? `Ask only these essential clarifying questions concisely: ${goalPlan.essentialQuestions.join(' | ')}. `
+          : ''
+      }${
+        goalPlan.requiresApproval
+          ? `IMPORTANT SAFEGUARD: ${goalPlan.approvalReason} Do NOT claim to execute it.`
+          : 'Present a clear, actionable plan distinguishing ready steps from optional improvements.'
+      }`
+    : '';
 
   const systemInstruction = buildJarvisSystemInstruction({
     agentInstruction: agent.instruction,
     emotionInstruction,
     memoryContextBlock: contextBlocks.join('\n\n'),
+    selfAwarenessInstruction,
+    collaborationInstruction,
+    goalInstruction,
+    personalityInstruction,
     jsonOutput: !isStreaming,
     viaVoice: req.viaVoice,
   });
@@ -532,7 +592,7 @@ export async function orchestrateJarvisTurn(
     commandMatch: null,
   });
 
-  // Step 7: Save short-term conversation + messages to Cloud SQL
+  // Step 7: Save short-term conversation + messages to Local SQLite / Neon PostgreSQL
   let savedConversationId: string | null = req.conversationId ?? null;
   const userUidForCache = req.user?.uid;
   const persistConversationTurn = async (): Promise<string | null> => {
@@ -814,6 +874,30 @@ export async function orchestrateJarvisTurn(
     await runExtraction();
   })().catch(() => {});
 
+  // Step 9: Deterministic Quality Control & Transparency Block
+  const qualityReview = runQualityReview({
+    prompt: req.prompt,
+    replyText: parsed.text,
+    intent,
+    toolsExecuted: [
+      'openrouter_chat',
+      ...(memoriesUsed.length > 0 ? ['memory_retrieval'] : []),
+      ...(collaboration.multiAgent ? ['multi_agent_coordination'] : []),
+      'quality_reviewer',
+    ],
+    source: 'openrouter',
+  });
+  const transparency = buildTransparencyBlock({
+    snapshot: selfSnapshot,
+    intent,
+    collaboration,
+    model: completion.model,
+    usedFallback: completion.usedFallback,
+    memoriesUsedCount: memoriesUsed.length,
+    qualityReview,
+    viaVoice: req.viaVoice,
+  });
+
   return {
     ok: true,
     text: parsed.text,
@@ -832,5 +916,9 @@ export async function orchestrateJarvisTurn(
     projectResumed,
     conflictsDetected,
     memoryStatus,
+    collaboration,
+    goalPlan,
+    qualityReview,
+    transparency,
   };
 }

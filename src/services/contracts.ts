@@ -1,10 +1,15 @@
 import type {
+  AgentCollaborationPlan,
+  ClientSituationalState,
   EmotionAnalysis,
   EmotionKey,
+  GoalPlan,
   MemoryCategory,
   MemoryItem,
   MemorySettings,
   PendingSensitiveMemory,
+  QualityReview,
+  TransparencyBlock,
 } from '../types/jarvis';
 
 /**
@@ -22,6 +27,7 @@ export interface AssistantModelRequest {
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
   currentEmotion?: EmotionKey;
   viaVoice?: boolean;
+  clientState?: ClientSituationalState;
   signal?: AbortSignal;
 }
 
@@ -38,6 +44,10 @@ export interface AssistantModelResponse {
   memoriesSaved?: MemoryItem[];
   pendingSensitiveMemories?: PendingSensitiveMemory[];
   memoryStatus?: 'active' | 'disabled' | 'unauthenticated' | 'error';
+  collaboration?: AgentCollaborationPlan;
+  goalPlan?: GoalPlan;
+  qualityReview?: QualityReview;
+  transparency?: TransparencyBlock;
 }
 
 export interface IAssistantModelService {
@@ -89,6 +99,34 @@ export interface INativeCompanionVoiceContract {
   registerGlobalPushToTalkHotkey: (accelerator: string) => Promise<void>;
   onWakeWordEvent: (handler: (payload: { keyword: string; timestampMs: number }) => void) => () => void;
   onAudioLevelEvent: (handler: (rms: number) => void) => () => void;
+}
+
+export interface DesktopWakeWordCompanionStatus {
+  nativeHostConnected: boolean;
+  backgroundListeningSupported: boolean;
+  systemTrayAvailable: boolean;
+  launchAtStartupEnabled: boolean;
+  engine: 'browser-prototype' | 'native-local-engine';
+  limitationNote: string;
+}
+
+/**
+ * Planned IPC bridge for the native Windows background wake-word companion (Tauri / Electron).
+ *
+ * IMPORTANT: NOT implemented in the browser prototype. A browser tab cannot reliably
+ * listen when minimized or closed, manage a Windows system tray icon, or launch at Windows startup.
+ */
+export interface IDesktopWakeWordBridge {
+  isAvailable: () => boolean;
+  getCompanionStatus: () => Promise<DesktopWakeWordCompanionStatus>;
+  startBackgroundStandby: (options: { keyword: string; masterMicEnabled: boolean }) => Promise<void>;
+  stopBackgroundStandby: () => Promise<void>;
+  restoreWindowFromTray: () => Promise<void>;
+  setSystemTrayEnabled: (enabled: boolean) => Promise<void>;
+  setLaunchAtStartup: (enabled: boolean) => Promise<void>;
+  onWakeWordDetected: (
+    handler: (payload: { keyword: string; confidence: number; timestampMs: number }) => void,
+  ) => () => void;
 }
 
 export interface MemorySaveOptions {

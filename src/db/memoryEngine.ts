@@ -1,6 +1,14 @@
 import crypto from 'node:crypto';
 import { and, desc, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
-import { db, isDatabaseConfigured } from './index.ts';
+import { getNeonDb, isNeonDatabaseConfigured } from './index.ts';
+
+const db = new Proxy({} as ReturnType<typeof getNeonDb>, {
+  get(_target, prop) {
+    const active = getNeonDb() as unknown as Record<PropertyKey, unknown>;
+    const val = active[prop];
+    return typeof val === 'function' ? val.bind(active) : val;
+  },
+});
 import {
   conversations,
   emotionalContextMemories,
@@ -279,7 +287,7 @@ export async function recordMemoryVersion(params: {
   changeReason: string;
   changedBy?: string;
 }): Promise<void> {
-  if (!isDatabaseConfigured) return;
+  if (!isNeonDatabaseConfigured()) return;
   await db.insert(memoryVersions).values({
     id: `ver-${crypto.randomUUID()}`,
     userId: params.userId,
@@ -630,6 +638,7 @@ export async function pruneExpiredShortTermMemories(userId: number): Promise<voi
 export async function createPersonalMemory(
   userId: number,
   input: {
+    id?: string;
     categorySlug?: string;
     title: string;
     content: string;
@@ -646,7 +655,7 @@ export async function createPersonalMemory(
 ): Promise<PersonalMemoryRecord> {
   assertNoSecret([input.title, input.content], 'personal memory');
   const now = new Date();
-  const id = `pm-${crypto.randomUUID()}`;
+  const id = input.id?.trim() || `pm-${crypto.randomUUID()}`;
   const title = input.title.trim().slice(0, 140);
   const content = input.content.trim().slice(0, 1600);
   const keywords = buildKeywordsString([title, content, input.categorySlug]);
@@ -793,6 +802,7 @@ export async function deletePersonalMemory(userId: number, memoryId: string): Pr
 export async function createKnowledgeMemory(
   userId: number,
   input: {
+    id?: string;
     categorySlug?: string;
     title: string;
     content: string;
@@ -812,7 +822,7 @@ export async function createKnowledgeMemory(
   const [created] = await db
     .insert(knowledgeMemories)
     .values({
-      id: `km-${crypto.randomUUID()}`,
+      id: input.id?.trim() || `km-${crypto.randomUUID()}`,
       userId,
       categorySlug: slugify(input.categorySlug ?? 'reference') || 'reference',
       title,
@@ -917,6 +927,7 @@ export async function deleteKnowledgeMemory(userId: number, memoryId: string): P
 export async function upsertUserPreference(
   userId: number,
   input: {
+    id?: string;
     preferenceKey?: string;
     category?: UserPreferenceRecord['category'];
     label: string;
@@ -977,7 +988,7 @@ export async function upsertUserPreference(
   const [created] = await db
     .insert(userPreferences)
     .values({
-      id: `pref-${crypto.randomUUID()}`,
+      id: input.id?.trim() || `pref-${crypto.randomUUID()}`,
       userId,
       preferenceKey: prefKey,
       category: input.category ?? 'communication',
@@ -1066,6 +1077,7 @@ export async function listProjectsForUser(userId: number): Promise<ProjectRecord
 export async function createProject(
   userId: number,
   input: {
+    id?: string;
     name: string;
     purpose?: string;
     requirements?: string;
@@ -1098,7 +1110,7 @@ export async function createProject(
   const [created] = await db
     .insert(projects)
     .values({
-      id: `proj-${crypto.randomUUID()}`,
+      id: input.id?.trim() || `proj-${crypto.randomUUID()}`,
       userId,
       name,
       purpose: (input.purpose ?? '').trim().slice(0, 1000),
@@ -1272,6 +1284,7 @@ export async function addProjectTask(
   userId: number,
   projectId: string,
   input: {
+    id?: string;
     title: string;
     status?: ProjectTaskRecord['status'];
     priority?: ProjectTaskRecord['priority'];
@@ -1291,7 +1304,7 @@ export async function addProjectTask(
   const [created] = await db
     .insert(projectTasks)
     .values({
-      id: `pt-${crypto.randomUUID()}`,
+      id: input.id?.trim() || `pt-${crypto.randomUUID()}`,
       projectId,
       userId,
       title: input.title.trim().slice(0, 180),
@@ -1375,6 +1388,7 @@ export async function addProjectMemoryNote(
   userId: number,
   projectId: string,
   input: {
+    id?: string;
     title: string;
     content: string;
     memoryType?: ProjectMemoryRecord['memoryType'];
@@ -1398,7 +1412,7 @@ export async function addProjectMemoryNote(
   const [created] = await db
     .insert(projectMemories)
     .values({
-      id: `pmem-${crypto.randomUUID()}`,
+      id: input.id?.trim() || `pmem-${crypto.randomUUID()}`,
       projectId,
       userId,
       title,

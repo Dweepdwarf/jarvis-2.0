@@ -4,7 +4,9 @@ import { ALLOWED_EMOTIONS } from './chatHelpers';
 import {
   classifyVoiceError,
   computeAudioRms,
+  computeNextStateOnConversationEnd,
   computeNormalizedAudioLevel,
+  detectSleepCommand,
   detectSpokenLanguage,
   detectWakeWord,
   downsampleFloat32,
@@ -13,6 +15,7 @@ import {
   getNextBargeInState,
   isTimeoutExpired,
   pcm16Base64ToFloat32,
+  resolveMicPrivacyState,
   selectBestVoice,
   VadDetector,
   VOICE_LANGUAGE_CATALOG,
@@ -185,4 +188,101 @@ test('RMS, normalized level, timeout, error classification, and PCM16 round-trip
 
   const down = downsampleFloat32(new Float32Array(480), 48000, 16000);
   assert.equal(down.length, 160);
+});
+
+test('detectSleepCommand matches sleep/goodbye phrases and custom phrases without false positives', () => {
+  assert.equal(detectSleepCommand('Goodbye Jarvis').matched, true);
+  assert.equal(detectSleepCommand('Go to sleep.').matched, true);
+  assert.equal(detectSleepCommand('Bye Jarvis!').matched, true);
+  assert.equal(detectSleepCommand('Sleep Jarvis').matched, true);
+  assert.equal(detectSleepCommand('Jarvis sleep').matched, true);
+  assert.equal(detectSleepCommand('Sleep').matched, true);
+  assert.equal(detectSleepCommand('Sleep mode please').matched, true);
+  assert.equal(detectSleepCommand('Standby').matched, true);
+  assert.equal(detectSleepCommand('Rest now', ['rest now']).matched, true);
+
+  // Should NOT false-trigger on informational questions containing "sleep"
+  assert.equal(detectSleepCommand('Explain how sleep cycles work in humans').matched, false);
+  assert.equal(detectSleepCommand('Can you write a script for standby power monitoring on Windows').matched, false);
+});
+
+test('computeNextStateOnConversationEnd preserves wake-word standby unless disabled or master switch is OFF', () => {
+  assert.equal(
+    computeNextStateOnConversationEnd({ masterMicEnabled: true, wakeWordEnabled: true }),
+    'wake-standby',
+  );
+  assert.equal(
+    computeNextStateOnConversationEnd({ masterMicEnabled: true, wakeWordEnabled: false }),
+    'disabled',
+  );
+  assert.equal(
+    computeNextStateOnConversationEnd({ masterMicEnabled: false, wakeWordEnabled: true }),
+    'disabled',
+  );
+});
+
+test('resolveMicPrivacyState resolves all 5 explicit visible microphone states with master override', () => {
+  // Master switch OFF always overrides everything
+  assert.equal(
+    resolveMicPrivacyState({
+      masterMicEnabled: false,
+      wakeStandbyActive: true,
+      conversationActive: true,
+      micPermission: 'granted',
+    }).state,
+    'disabled',
+  );
+
+  // Permission denied clearly explains Windows + browser access
+  const denied = resolveMicPrivacyState({
+    masterMicEnabled: true,
+    wakeStandbyActive: false,
+    conversationActive: false,
+    micPermission: 'denied',
+  });
+  assert.equal(denied.state, 'permission-denied');
+  assert.equal(denied.label, 'Microphone permission denied');
+  assert.ok(denied.detail.includes('Windows'));
+
+  // Unavailable when unsupported
+  assert.equal(
+    resolveMicPrivacyState({
+      masterMicEnabled: true,
+      wakeStandbyActive: false,
+      conversationActive: false,
+      micPermission: 'unsupported',
+    }).state,
+    'unavailable',
+  );
+  assert.equal(
+    resolveMicPrivacyState({
+      masterMicEnabled: true,
+      wakeStandbyActive: false,
+      conversationActive: false,
+      micPermission: 'granted',
+      sttSupported: false,
+    }).state,
+    'unavailable',
+  );
+
+  // Conversation active takes precedence over standby
+  assert.equal(
+    resolveMicPrivacyState({
+      masterMicEnabled: true,
+      wakeStandbyActive: true,
+      conversationActive: true,
+      micPermission: 'granted',
+    }).state,
+    'conversation-active',
+  );
+
+  // Wake-word standby visible state
+  const standby = resolveMicPrivacyState({
+    masterMicEnabled: true,
+    wakeStandbyActive: true,
+    conversationActive: false,
+    micPermission: 'granted',
+  });
+  assert.equal(standby.state, 'wake-standby');
+  assert.equal(standby.label, 'Wake-word standby');
 });

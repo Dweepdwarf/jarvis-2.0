@@ -253,11 +253,19 @@ async function sendCompletionOnce(params: {
   maxTokens?: number;
   timeoutMs?: number;
   tools?: unknown[];
+  signal?: AbortSignal;
 }): Promise<
   | { ok: true; text: string; model: string; usage: OpenRouterUsageSnapshot | null }
   | { ok: false; status?: number; message: string }
 > {
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort(params.signal?.reason ?? new Error('Cancelled'));
+  if (params.signal) {
+    if (params.signal.aborted) {
+      return { ok: false, message: 'Cancelled' };
+    }
+    params.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const timer = setTimeout(
     () => controller.abort(new Error('OpenRouter request TIMEOUT')),
     params.timeoutMs ?? REQUEST_TIMEOUT_MS,
@@ -318,6 +326,9 @@ async function sendCompletionOnce(params: {
     return { ok: false, message: err instanceof Error ? err.message : String(err ?? '') };
   } finally {
     clearTimeout(timer);
+    if (params.signal) {
+      params.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -349,6 +360,7 @@ export async function createOpenRouterCompletion(params: {
   maxTokens?: number;
   timeoutMs?: number;
   tools?: unknown[];
+  signal?: AbortSignal;
 }): Promise<OpenRouterCompletionResult> {
   const apiKey = (params.apiKey ?? '').trim();
   if (!apiKey) {
@@ -393,6 +405,7 @@ export async function createOpenRouterCompletion(params: {
         maxTokens: params.maxTokens,
         timeoutMs: params.timeoutMs,
         tools: params.tools,
+        signal: params.signal,
       });
 
       if (result.ok) {

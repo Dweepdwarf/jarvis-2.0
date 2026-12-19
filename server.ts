@@ -4,6 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  checkNeonHealth,
+  createEphemeralNeonPool,
+  createPool,
+  reconfigureNeonPool,
+  sanitizeDatabaseError,
+  validateNeonConnectionUrl,
+} from './src/db/index.ts';
+import {
   clearMemoriesForUser,
   createMemoryForUser,
   deleteMemoryForUser,
@@ -11,6 +19,12 @@ import {
   listMemoriesForUser,
   updateMemoryForUser,
 } from './src/db/memories.ts';
+import { runNeonMigrations } from './src/db/neonMigrations.ts';
+import {
+  exportLocalBackup,
+  getLocalSqliteStatus,
+  restoreLocalBackup,
+} from './src/db/sqliteStore.ts';
 import {
   addProjectMemoryNote,
   addProjectTask,
@@ -44,10 +58,9 @@ import {
   updateProjectTask,
   updateUserMemoryPreferences,
   upsertUserPreference,
-} from './src/db/memoryEngine.ts';
+} from './src/db/hybridMemoryEngine.ts';
 import {
   optionalAuth,
-  requireAuth,
   type AuthRequest,
 } from './src/middleware/auth.ts';
 import { validateChatRequest } from './src/services/chatHelpers.ts';
@@ -64,6 +77,11 @@ import {
   synthesizeElevenLabsSpeech,
   testElevenLabsConnection,
 } from './src/services/elevenLabsService.ts';
+import {
+  analyzePerformanceForImprovements,
+  buildSelfAwarenessSnapshot,
+  generateProactiveInsights,
+} from './src/services/intelligenceEngine.ts';
 import { orchestrateJarvisTurn } from './src/services/jarvisOrchestrator.ts';
 import {
   ALLOWED_MEMORY_CATEGORIES,
@@ -78,10 +96,27 @@ import {
   OPENROUTER_BASE_URL,
   testOpenRouterConnection,
 } from './src/services/openRouterService.ts';
+import {
+  isAutoSyncEnabled,
+  setAutoSyncEnabled,
+  syncScopeWithActiveNeon,
+} from './src/services/syncEngine.ts';
+import {
+  approveAutonomousTask,
+  cancelAutonomousTask,
+  createAutonomousTask,
+  deleteAutonomousTask,
+  listTasksForScope,
+} from './src/services/taskManager.ts';
 import type {
+  AutonomousTaskKind,
+  ClientSituationalState,
   EmotionKey,
   MemoryCategory,
   MemoryItem,
+  MicPrivacyState,
+  NavSection,
+  SphereState,
 } from './src/types/jarvis.ts';
 
 dotenv.config();
@@ -100,6 +135,13 @@ function stripInternalMemoryFields(
 
 function getScopeFromReq(req: AuthRequest): string {
   return resolveScopeKey(req.user?.uid ?? null);
+}
+
+function getMemoryOwner(req: AuthRequest): { uid: string; email: string } {
+  if (req.user?.uid) {
+    return { uid: req.user.uid, email: req.user.email ?? '' };
+  }
+  return { uid: 'local_workspace', email: 'local@device' };
 }
 
 function isCredentialProviderId(value: string): value is CredentialProviderId {
@@ -498,9 +540,9 @@ async function startServer() {
   });
 
   // --- Authenticated Memory Settings ---
-  app.get('/api/memories/settings', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/memories/settings', optionalAuth, async (req: AuthRequest, res) => {
     try {
-      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const user = await getOrCreateUser(getMemoryOwner(req).uid, getMemoryOwner(req).email);
       res.json({
         autoMemoryExtraction: user.autoMemoryExtraction,
         emotionalMemoryEnabled: user.emotionalMemoryEnabled,
@@ -1263,6 +1305,73 @@ async function startServer() {
     }
   });
 
+  const TASK_PERSISTENCE_NOTE =
+    'Runs inside the active JARVIS server session only; tasks do not continue after server shutdown.';
+
+  const ALLOWED_TASK_KINDS = new Set<AutonomousTaskKind>([
+    'research',
+    'planning',
+    'analysis',
+    'document',
+    'project_review',
+    'quality_check',
+    'reminder',
+  ]);
+
+  const ALLOWED_SECTIONS = new Set<NavSection>([
+    'home',
+    'conversations',
+    'memory',
+    'agents',
+    'intelligence',
+    'activity',
+    'settings',
+  ]);
+
+  const ALLOWED_MIC_PRIVACY = new Set<MicPrivacyState>([
+    'wake-standby',
+    'conversation-active',
+    'disabled',
+    'permission-denied',
+    'unavailable',
+  ]);
+
+  const ALLOWED_SPHERE_STATES = new Set<SphereState>([
+    'idle',
+    'listening',
+    'thinking',
+    'speaking',
+    'sleeping',
+    'interrupted',
+    'error',
+  ]);
+
+  function sanitizeClientState(raw: unknown): Partial<ClientSituationalState> | undefined {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const obj = raw as Record<string, unknown>;
+    const out: Partial<ClientSituationalState> = {};
+    if (typeof obj.online === 'boolean') out.online = obj.online;
+    if (typeof obj.activeSection === 'string' && ALLOWED_SECTIONS.has(obj.activeSection as NavSection)) {
+      out.activeSection = obj.activeSection as NavSection;
+    }
+    if (typeof obj.activeThreadTitle === 'string') {
+      out.activeThreadTitle = obj.activeThreadTitle.slice(0, 120);
+    }
+    if (typeof obj.micPrivacyState === 'string' && ALLOWED_MIC_PRIVACY.has(obj.micPrivacyState as MicPrivacyState)) {
+      out.micPrivacyState = obj.micPrivacyState as MicPrivacyState;
+    }
+    if (typeof obj.micActive === 'boolean') out.micActive = obj.micActive;
+    if (typeof obj.wakeStandbyActive === 'boolean') out.wakeStandbyActive = obj.wakeStandbyActive;
+    if (typeof obj.masterMicEnabled === 'boolean') out.masterMicEnabled = obj.masterMicEnabled;
+    if (typeof obj.sphereState === 'string' && ALLOWED_SPHERE_STATES.has(obj.sphereState as SphereState)) {
+      out.sphereState = obj.sphereState as SphereState;
+    }
+    if (typeof obj.emotion === 'string' && obj.emotion.length > 0 && obj.emotion.length <= 32) {
+      out.emotion = obj.emotion as EmotionKey;
+    }
+    return out;
+  }
+
   // --- Central JARVIS Orchestrator Chat (JSON) ---
   app.post('/api/chat', optionalAuth, async (req: AuthRequest, res) => {
     const validated = validateChatRequest(req.body);
@@ -1271,14 +1380,16 @@ async function startServer() {
       return;
     }
 
+    const bodyObj = req.body as Record<string, unknown>;
     const rawConvId =
-      typeof (req.body as Record<string, unknown>)?.conversationId === 'string'
-        ? String((req.body as Record<string, unknown>).conversationId).trim()
+      typeof bodyObj?.conversationId === 'string'
+        ? String(bodyObj.conversationId).trim()
         : null;
     const rawLang =
-      typeof (req.body as Record<string, unknown>)?.language === 'string'
-        ? String((req.body as Record<string, unknown>).language).trim()
+      typeof bodyObj?.language === 'string'
+        ? String(bodyObj.language).trim()
         : undefined;
+    const clientState = sanitizeClientState(bodyObj?.clientState);
 
     const result = await orchestrateJarvisTurn({
       scopeKey: getScopeFromReq(req),
@@ -1289,6 +1400,7 @@ async function startServer() {
       currentEmotion: validated.value.currentEmotion,
       viaVoice: validated.value.viaVoice,
       language: rawLang,
+      clientState,
       stream: false,
     });
 
@@ -1314,6 +1426,10 @@ async function startServer() {
       projectResumed: result.projectResumed ?? null,
       conflictsDetected: result.conflictsDetected ?? 0,
       memoryStatus: result.memoryStatus,
+      collaboration: result.collaboration,
+      goalPlan: result.goalPlan,
+      qualityReview: result.qualityReview,
+      transparency: result.transparency,
     });
   });
 
@@ -1343,14 +1459,16 @@ async function startServer() {
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
+    const bodyObj = req.body as Record<string, unknown>;
     const rawConvId =
-      typeof (req.body as Record<string, unknown>)?.conversationId === 'string'
-        ? String((req.body as Record<string, unknown>).conversationId).trim()
+      typeof bodyObj?.conversationId === 'string'
+        ? String(bodyObj.conversationId).trim()
         : null;
     const rawLang =
-      typeof (req.body as Record<string, unknown>)?.language === 'string'
-        ? String((req.body as Record<string, unknown>).language).trim()
+      typeof bodyObj?.language === 'string'
+        ? String(bodyObj.language).trim()
         : undefined;
+    const clientState = sanitizeClientState(bodyObj?.clientState);
 
     const result = await orchestrateJarvisTurn({
       scopeKey: getScopeFromReq(req),
@@ -1361,6 +1479,7 @@ async function startServer() {
       currentEmotion: validated.value.currentEmotion,
       viaVoice: validated.value.viaVoice,
       language: rawLang,
+      clientState,
       stream: true,
       signal: abortController.signal,
       onMeta: (meta) => writeEvent('meta', meta),
@@ -1390,8 +1509,342 @@ async function startServer() {
       projectResumed: result.projectResumed ?? null,
       conflictsDetected: result.conflictsDetected ?? 0,
       memoryStatus: result.memoryStatus,
+      collaboration: result.collaboration,
+      goalPlan: result.goalPlan,
+      qualityReview: result.qualityReview,
+      transparency: result.transparency,
     });
     res.end();
+  });
+
+  // --- Autonomous Intelligence Status & Session Background Tasks ---
+  app.post('/api/intelligence/status', optionalAuth, (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const bodyObj = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const clientState = sanitizeClientState(bodyObj.clientState);
+    const prefs = getUserAiPreferences(scopeKey);
+    const openRouterConfigured = Boolean(credentialVault.getSecret(scopeKey, 'openrouter'));
+    const elevenLabsConfigured = Boolean(credentialVault.getSecret(scopeKey, 'elevenlabs'));
+    const tasks = listTasksForScope(scopeKey);
+
+    const snapshot = buildSelfAwarenessSnapshot({
+      openRouterConfigured,
+      connectedModel: prefs.primaryModel || 'openrouter/free',
+      fallbackModel: prefs.fallbackModel || null,
+      elevenLabsConfigured,
+      clientState,
+      tasks,
+    });
+
+    const insights = generateProactiveInsights({ snapshot, tasks });
+    const improvements = analyzePerformanceForImprovements({ tasks, snapshot });
+
+    res.json({
+      ok: true,
+      snapshot,
+      insights,
+      improvements,
+      taskPersistenceNote: TASK_PERSISTENCE_NOTE,
+    });
+  });
+
+  app.get('/api/tasks', optionalAuth, (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const tasks = listTasksForScope(scopeKey);
+    res.json({
+      ok: true,
+      tasks,
+      persistenceNote: TASK_PERSISTENCE_NOTE,
+    });
+  });
+
+  app.post('/api/tasks', optionalAuth, (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const bodyObj = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const title = typeof bodyObj.title === 'string' ? bodyObj.title.trim() : '';
+    const prompt = typeof bodyObj.prompt === 'string' ? bodyObj.prompt.trim() : '';
+    const kindRaw = typeof bodyObj.kind === 'string' ? bodyObj.kind.trim() : 'research';
+    const delaySeconds =
+      typeof bodyObj.delaySeconds === 'number' && Number.isFinite(bodyObj.delaySeconds)
+        ? Math.floor(bodyObj.delaySeconds)
+        : undefined;
+
+    if (!title && !prompt) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Provide a task title or prompt.' });
+      return;
+    }
+
+    if (!ALLOWED_TASK_KINDS.has(kindRaw as AutonomousTaskKind)) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Unsupported task kind.' });
+      return;
+    }
+
+    const task = createAutonomousTask({
+      scopeKey,
+      title: title || prompt.slice(0, 80),
+      prompt: prompt || title,
+      kind: kindRaw as AutonomousTaskKind,
+      delaySeconds,
+    });
+
+    res.status(201).json({ ok: true, task });
+  });
+
+  app.post('/api/tasks/:id/approve', optionalAuth, (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const taskId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const result = approveAutonomousTask(scopeKey, taskId);
+    if (!result.ok) {
+      res.status(result.status).json({ code: 'TASK_ERROR', error: result.error });
+      return;
+    }
+    res.json({ ok: true, task: result.task });
+  });
+
+  app.post('/api/tasks/:id/cancel', optionalAuth, (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const taskId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const result = cancelAutonomousTask(scopeKey, taskId);
+    if (!result.ok) {
+      res.status(result.status).json({ code: 'TASK_ERROR', error: result.error });
+      return;
+    }
+    res.json({ ok: true, task: result.task });
+  });
+
+  app.delete('/api/tasks/:id', optionalAuth, (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const taskId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const removed = deleteAutonomousTask(scopeKey, taskId);
+    if (!removed) {
+      res.status(404).json({ code: 'NOT_FOUND', error: 'Task not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // --- Database Architecture: Local SQLite + Neon PostgreSQL + Sync + Backup ---
+  const DB_MIGRATION_NOTE =
+    'Every JARVIS installation connects to its own personal Neon PostgreSQL database. Local SQLite works offline with no account or cloud database required.';
+
+  async function resolveDatabaseDataScope(req: AuthRequest): Promise<string> {
+    const owner = getMemoryOwner(req);
+    const localUser = await getOrCreateUser(owner.uid, owner.email);
+    return `uid_${localUser.id}`;
+  }
+
+  app.get('/api/database/status', optionalAuth, async (req: AuthRequest, res) => {
+    const credScope = getScopeFromReq(req);
+    const dataScope = await resolveDatabaseDataScope(req);
+    const vaultStatus = credentialVault.getStatus(credScope, 'neon');
+    const savedNeonUrl =
+      vaultStatus.source === 'vault' ? credentialVault.getSecret(credScope, 'neon') : null;
+
+    if (savedNeonUrl) {
+      try {
+        reconfigureNeonPool(savedNeonUrl);
+      } catch {
+        // Leave pool offline if URL is malformed
+      }
+    }
+
+    const local = getLocalSqliteStatus(dataScope);
+    const neon = await checkNeonHealth();
+
+    res.json({
+      ok: true,
+      local,
+      neon,
+      neonMaskedUrl:
+        vaultStatus.source === 'vault'
+          ? vaultStatus.maskedKey
+          : neon.configured && neon.host
+            ? `postgresql://••••@${neon.host}/${neon.database ?? 'neondb'}`
+            : null,
+      autoSyncEnabled: isAutoSyncEnabled(dataScope),
+      migrationNote: DB_MIGRATION_NOTE,
+    });
+  });
+
+  app.put('/api/database/neon', optionalAuth, async (req: AuthRequest, res) => {
+    const credScope = getScopeFromReq(req);
+    const bodyObj = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawUrl = typeof bodyObj.connectionUrl === 'string' ? bodyObj.connectionUrl.trim() : '';
+
+    const validated = validateNeonConnectionUrl(rawUrl);
+    if (!validated.ok) {
+      res.status(400).json({ code: 'INVALID_CONNECTION_URL', error: validated.error });
+      return;
+    }
+
+    try {
+      const status = credentialVault.setSecret(credScope, 'neon', validated.url);
+      reconfigureNeonPool(validated.url);
+
+      const tempPool = createEphemeralNeonPool(validated.url);
+      let neonHealth = await checkNeonHealth(validated.url, { source: 'vault' });
+      if (neonHealth.connected) {
+        try {
+          const mig = await runNeonMigrations(tempPool);
+          neonHealth = {
+            ...neonHealth,
+            schemaVersion: mig.version,
+            migrationUpToDate: mig.missingTables.length === 0,
+            tablesPresent: mig.presentTables,
+            tablesMissing: mig.missingTables,
+          };
+          credentialVault.recordVerification(credScope, 'neon', true, null);
+        } catch (err) {
+          const errMsg = sanitizeDatabaseError(err);
+          neonHealth = { ...neonHealth, error: errMsg };
+          credentialVault.recordVerification(credScope, 'neon', false, errMsg);
+        }
+      } else {
+        credentialVault.recordVerification(credScope, 'neon', false, neonHealth.error);
+      }
+      await tempPool.end().catch(() => undefined);
+
+      res.json({
+        ok: true,
+        neon: neonHealth,
+        neonMaskedUrl: status.maskedKey,
+      });
+    } catch (err) {
+      res.status(500).json({
+        code: 'NEON_CONFIG_ERROR',
+        error: sanitizeDatabaseError(err),
+      });
+    }
+  });
+
+  app.post('/api/database/neon/test', optionalAuth, async (req: AuthRequest, res) => {
+    const credScope = getScopeFromReq(req);
+    const bodyObj = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const draftUrl = typeof bodyObj.connectionUrl === 'string' ? bodyObj.connectionUrl.trim() : '';
+
+    if (draftUrl) {
+      const validated = validateNeonConnectionUrl(draftUrl);
+      if (!validated.ok) {
+        res.status(400).json({ code: 'INVALID_CONNECTION_URL', error: validated.error });
+        return;
+      }
+      const health = await checkNeonHealth(validated.url, { source: 'vault' });
+      res.json({ ok: health.connected, neon: health });
+      return;
+    }
+
+    const vaultStatus = credentialVault.getStatus(credScope, 'neon');
+    const savedUrl = vaultStatus.source === 'vault' ? credentialVault.getSecret(credScope, 'neon') : null;
+    const health = await checkNeonHealth(savedUrl ?? undefined);
+    if (savedUrl) {
+      credentialVault.recordVerification(credScope, 'neon', health.connected, health.error);
+    }
+    res.json({ ok: health.connected, neon: health });
+  });
+
+  app.post('/api/database/neon/migrate', optionalAuth, async (req: AuthRequest, res) => {
+    const credScope = getScopeFromReq(req);
+    const vaultStatus = credentialVault.getStatus(credScope, 'neon');
+    const savedUrl = vaultStatus.source === 'vault' ? credentialVault.getSecret(credScope, 'neon') : null;
+    if (savedUrl) {
+      try {
+        reconfigureNeonPool(savedUrl);
+      } catch (err) {
+        res.status(400).json({
+          code: 'INVALID_CONNECTION_URL',
+          error: sanitizeDatabaseError(err),
+        });
+        return;
+      }
+    }
+    const pool = createPool();
+    if (!pool) {
+      res.status(400).json({
+        code: 'NEON_NOT_CONNECTED',
+        error: 'Connect a Neon PostgreSQL database before running migrations.',
+      });
+      return;
+    }
+    try {
+      const mig = await runNeonMigrations(pool);
+      const health = await checkNeonHealth();
+      res.json({
+        ok: true,
+        applied: mig.applied,
+        appliedVersions: mig.appliedVersions,
+        version: mig.version,
+        tablesPresent: mig.presentTables,
+        tablesMissing: mig.missingTables,
+        neon: health,
+      });
+    } catch (err) {
+      res.status(500).json({
+        code: 'MIGRATION_ERROR',
+        error: sanitizeDatabaseError(err),
+      });
+    }
+  });
+
+  app.delete('/api/database/neon', optionalAuth, async (req: AuthRequest, res) => {
+    const credScope = getScopeFromReq(req);
+    const dataScope = await resolveDatabaseDataScope(req);
+    credentialVault.removeSecret(credScope, 'neon');
+    setAutoSyncEnabled(dataScope, false);
+    reconfigureNeonPool(null);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/database/sync', optionalAuth, async (req: AuthRequest, res) => {
+    const credScope = getScopeFromReq(req);
+    const dataScope = await resolveDatabaseDataScope(req);
+    const vaultStatus = credentialVault.getStatus(credScope, 'neon');
+    const savedUrl = vaultStatus.source === 'vault' ? credentialVault.getSecret(credScope, 'neon') : null;
+    if (savedUrl) {
+      try {
+        reconfigureNeonPool(savedUrl);
+      } catch (err) {
+        res.status(400).json({
+          code: 'INVALID_CONNECTION_URL',
+          error: sanitizeDatabaseError(err),
+        });
+        return;
+      }
+    }
+    const result = await syncScopeWithActiveNeon(dataScope);
+    res.json({ ok: result.ok, result });
+  });
+
+  app.put('/api/database/auto-sync', optionalAuth, async (req: AuthRequest, res) => {
+    const dataScope = await resolveDatabaseDataScope(req);
+    const bodyObj = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const enabled = Boolean(bodyObj.enabled);
+    const active = setAutoSyncEnabled(dataScope, enabled);
+    res.json({ ok: true, autoSyncEnabled: active });
+  });
+
+  app.get('/api/database/backup', optionalAuth, async (req: AuthRequest, res) => {
+    const dataScope = await resolveDatabaseDataScope(req);
+    const bundle = exportLocalBackup(dataScope);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="jarvis-local-backup-${new Date().toISOString().slice(0, 10)}.json"`,
+    );
+    res.send(JSON.stringify(bundle, null, 2));
+  });
+
+  app.post('/api/database/restore', optionalAuth, async (req: AuthRequest, res) => {
+    const dataScope = await resolveDatabaseDataScope(req);
+    const bodyObj = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    try {
+      const outcome = restoreLocalBackup(dataScope, bodyObj.bundle);
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      res.status(400).json({
+        code: 'INVALID_BACKUP',
+        error: err instanceof Error ? err.message : 'Unable to restore backup file.',
+      });
+    }
   });
 
   // Structured JSON for malformed JSON bodies

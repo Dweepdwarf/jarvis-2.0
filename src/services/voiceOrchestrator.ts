@@ -14,6 +14,8 @@ import type {
 import { optionalAuthHeaders } from '../lib/firebase';
 import { microphoneService } from './microphoneService';
 import {
+  computeNextStateOnConversationEnd,
+  detectSleepCommand,
   detectSpokenLanguage,
   detectWakeWord,
   getEmotionalVoiceModulation,
@@ -323,7 +325,9 @@ export class BrowserSpeechSynthesisService implements ISpeechSynthesisService {
 
 export interface VoiceOrchestratorConfig {
   listeningMode: ListeningMode;
+  masterMicEnabled: boolean;
   wakeWordEnabled: boolean;
+  sleepCommands?: string[];
   preferredLanguage: VoiceLanguage;
   autoLanguageDetection: boolean;
   speechInterruptionEnabled: boolean;
@@ -354,6 +358,8 @@ export interface VoiceOrchestratorCallbacks {
   } | null>;
   onError: (message: string, code: string) => void;
   onMicStateChange: (active: boolean) => void;
+  onConversationStateChange?: (active: boolean) => void;
+  onWakeStandbyChange?: (active: boolean) => void;
   onInterrupted: () => void;
   onSessionStopped: () => void;
 }
@@ -619,18 +625,67 @@ export class VoiceOrchestrator {
   private transport: VoiceTransportMode = 'idle';
   private status: VoiceSessionStatus = 'inactive';
   private active = false;
+  private conversationActive = false;
+  private wakeStandbyActive = false;
   private lastActivityMs = Date.now();
   private inactivityTimer: number | null = null;
   private wakeAwaitingCommand = false;
   private speakingGuard = false;
   private bargeInInProgress = false;
+  private visibilityHandler: (() => void) | null = null;
 
   get isRunning(): boolean {
     return this.active;
   }
 
+  get isConversationActive(): boolean {
+    return this.conversationActive;
+  }
+
+  get isWakeStandbyActive(): boolean {
+    return this.wakeStandbyActive;
+  }
+
   get currentTransport(): VoiceTransportMode {
     return this.transport;
+  }
+
+  private setConversationActive(next: boolean) {
+    if (this.conversationActive === next) return;
+    this.conversationActive = next;
+    this.callbacks?.onConversationStateChange?.(next);
+  }
+
+  private setWakeStandbyActive(next: boolean) {
+    if (this.wakeStandbyActive === next) return;
+    this.wakeStandbyActive = next;
+    this.callbacks?.onWakeStandbyChange?.(next);
+  }
+
+  private bindVisibilityListener() {
+    if (typeof document === 'undefined' || this.visibilityHandler) return;
+    this.visibilityHandler = () => {
+      if (!this.active || !this.wakeStandbyActive) return;
+      if (document.hidden) {
+        this.setStatus(
+          'standby-wake',
+          'Wake-word standby · Tab hidden (browser may pause listening)',
+        );
+      } else {
+        this.setStatus(
+          'standby-wake',
+          'Wake-word standby · Listening locally for "Jarvis"',
+        );
+      }
+    };
+    document.addEventListener('visibilitychange', this.visibilityHandler);
+  }
+
+  private unbindVisibilityListener() {
+    if (typeof document !== 'undefined' && this.visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
   }
 
   updateConfig(patch: Partial<VoiceOrchestratorConfig>) {
@@ -638,6 +693,18 @@ export class VoiceOrchestrator {
     this.config = { ...this.config, ...patch };
     this.vad.updateConfig({ sensitivity: this.config.listeningSensitivity });
     microphoneService.setSensitivity(this.config.listeningSensitivity);
+    if (patch.masterMicEnabled === false) {
+      this.stop();
+    }
+  }
+
+  setMasterMicEnabled(enabled: boolean) {
+    if (this.config) {
+      this.config.masterMicEnabled = enabled;
+    }
+    if (!enabled) {
+      this.stop();
+    }
   }
 
   private setStatus(status: VoiceSessionStatus, caption: string) {
@@ -662,11 +729,7 @@ export class VoiceOrchestrator {
         return;
       }
       if (isTimeoutExpired(this.lastActivityMs, Date.now(), this.config.inactivityTimeoutSec)) {
-        if (this.config.listeningMode === 'wake-word' && this.config.wakeWordEnabled) {
-          this.returnToWakeStandby();
-        } else if (this.config.listeningMode === 'conversation') {
-          this.stop();
-        }
+        this.endConversation('Inactivity timeout · Returning to wake-word standby.');
       }
     }, 2000);
   }
@@ -682,9 +745,106 @@ export class VoiceOrchestrator {
     config: VoiceOrchestratorConfig,
     callbacks: VoiceOrchestratorCallbacks,
   ): Promise<void> {
+    const enterWakeStandby = config.masterMicEnabled && config.wakeWordEnabled && config.listeningMode === 'wake-word';
+    await this.startInternal(config, callbacks, enterWakeStandby);
+  }
+
+  /** Starts the microphone specifically in low-overhead wake-word standby ("Jarvis"). */
+  async startWakeStandby(
+    config: VoiceOrchestratorConfig,
+    callbacks: VoiceOrchestratorCallbacks,
+  ): Promise<void> {
+    if (!config.masterMicEnabled) {
+      this.callbacks = callbacks;
+      callbacks.onError(
+        'Master microphone privacy switch is OFF. Turn it ON before enabling wake-word standby.',
+        'MASTER_MIC_DISABLED',
+      );
+      return;
+    }
+    if (!config.wakeWordEnabled) {
+      return;
+    }
+    await this.startInternal(config, callbacks, true);
+  }
+
+  /** Starts active conversation immediately (or promotes running wake-word standby). */
+  async startConversation(
+    config: VoiceOrchestratorConfig,
+    callbacks: VoiceOrchestratorCallbacks,
+  ): Promise<void> {
+    if (!config.masterMicEnabled) {
+      this.callbacks = callbacks;
+      callbacks.onError(
+        'Master microphone privacy switch is OFF. Turn it ON before starting voice conversation.',
+        'MASTER_MIC_DISABLED',
+      );
+      return;
+    }
+    if (this.active && this.transport === 'browser-voice') {
+      this.config = { ...config };
+      this.callbacks = callbacks;
+      this.activateConversation();
+      return;
+    }
+    await this.startInternal(config, callbacks, false);
+  }
+
+  /** Promotes an already-running session into active conversation mode. */
+  activateConversation(): void {
+    if (!this.active || !this.config || !this.config.masterMicEnabled) return;
+    this.wakeAwaitingCommand = false;
+    this.setWakeStandbyActive(false);
+    this.setConversationActive(true);
+    this.captureBrowserCommand();
+  }
+
+  /**
+   * Ends active conversation ONLY.
+   * Respects separation rule: returns to wake-word standby if masterMicEnabled && wakeWordEnabled.
+   */
+  endConversation(standbyNote?: string): void {
+    this.tts.cancel();
+    this.elevenLabsPlayer.cancel();
+    this.speakingGuard = false;
+    this.wakeAwaitingCommand = false;
+    this.setConversationActive(false);
+
+    if (!this.active || !this.config) {
+      this.stop();
+      return;
+    }
+
+    const next = computeNextStateOnConversationEnd({
+      masterMicEnabled: this.config.masterMicEnabled,
+      wakeWordEnabled: this.config.wakeWordEnabled,
+    });
+
+    if (next === 'wake-standby') {
+      this.returnToWakeStandby(standbyNote);
+    } else {
+      this.stop();
+    }
+  }
+
+  private async startInternal(
+    config: VoiceOrchestratorConfig,
+    callbacks: VoiceOrchestratorCallbacks,
+    enterWakeStandby: boolean,
+  ): Promise<void> {
     this.stop();
-    this.config = config;
     this.callbacks = callbacks;
+
+    if (!config.masterMicEnabled) {
+      callbacks.onError(
+        'Master microphone privacy switch is OFF. All listening is blocked.',
+        'MASTER_MIC_DISABLED',
+      );
+      callbacks.onSessionStopped();
+      return;
+    }
+
+    this.config = { ...config };
     this.active = true;
     this.touchActivity();
     this.vad.reset();
@@ -704,7 +864,6 @@ export class VoiceOrchestrator {
     if (!this.active) return;
     this.elevenLabsAvailable = Boolean(statusInfo?.elevenLabsConfigured);
 
-    const enterWakeStandby = config.listeningMode === 'wake-word' && config.wakeWordEnabled;
     await this.startBrowserVoicePipeline(enterWakeStandby);
   }
 
@@ -759,33 +918,53 @@ export class VoiceOrchestrator {
 
     callbacks.onMicStateChange(true);
     this.setTransport('browser-voice');
+    this.bindVisibilityListener();
     this.startInactivityMonitor();
 
     if (enterWakeStandby) {
       this.returnToWakeStandby();
     } else {
+      this.setWakeStandbyActive(false);
+      this.setConversationActive(true);
       this.captureBrowserCommand();
     }
   }
 
-  private returnToWakeStandby() {
-    if (!this.active || !this.config) return;
+  private returnToWakeStandby(customCaption?: string) {
+    if (!this.active || !this.config || !this.config.masterMicEnabled || !this.config.wakeWordEnabled) {
+      this.stop();
+      return;
+    }
     this.wakeAwaitingCommand = false;
     this.speakingGuard = false;
+    this.setConversationActive(false);
+    this.setWakeStandbyActive(true);
     this.tts.cancel();
+    this.elevenLabsPlayer.cancel();
+
     const lang = this.config.preferredLanguage === 'auto' ? 'en-IN' : this.config.preferredLanguage;
-    this.setStatus('standby-wake', 'Wake word active ("Jarvis") · Browser mic open');
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    const defaultCaption = isHidden
+      ? 'Wake-word standby · Tab hidden (browser may pause listening)'
+      : 'Wake-word standby · Listening locally for "Jarvis"';
+    this.setStatus('standby-wake', customCaption || defaultCaption);
+
     this.stt.startWakeWordListener(
       'jarvis',
       (trailingCommand) => {
-        if (!this.active || !this.config) return;
+        if (!this.active || !this.config || !this.config.masterMicEnabled) return;
         this.touchActivity();
+        this.setWakeStandbyActive(false);
+        this.setConversationActive(true);
+
         if (trailingCommand) {
           void this.handleFallbackUtterance(trailingCommand);
           return;
         }
-        // Respond naturally to "Jarvis." with a brief "Yes?" and listen for the actual command
+
+        // Exact workflow: "Jarvis" -> immediately activate conversation mic, respond "Yes?", then wait
         this.wakeAwaitingCommand = true;
+        this.callbacks?.onTranscriptMessage('assistant', 'Yes?', this.config.preferredLanguage);
         if (this.config.autoResponsePlayback) {
           this.speakingGuard = true;
           this.setStatus('speaking', 'Yes?');
@@ -797,7 +976,7 @@ export class VoiceOrchestrator {
             onAmplitude: (lvl) => this.callbacks?.onAudioLevel(lvl),
           }).then(() => {
             this.speakingGuard = false;
-            if (this.active) {
+            if (this.active && this.conversationActive) {
               this.captureBrowserCommand();
             }
           });
@@ -855,25 +1034,27 @@ export class VoiceOrchestrator {
   }
 
   private captureBrowserCommand() {
-    if (!this.active || !this.config) return;
+    if (!this.active || !this.config || !this.config.masterMicEnabled) return;
     const lang = this.config.preferredLanguage === 'auto' ? 'en-IN' : this.config.preferredLanguage;
     this.touchActivity();
+    this.setWakeStandbyActive(false);
+    this.setConversationActive(true);
     this.setStatus(
       'listening',
       this.wakeAwaitingCommand
-        ? 'Listening for your request… (Browser STT)'
-        : 'Listening… (Browser STT)',
+        ? 'Listening for your command…'
+        : 'Conversation active · Listening…',
     );
 
     this.stt.startCommandCapture(
       {
         onInterim: (interim) => {
-          if (!this.active) return;
+          if (!this.active || !this.conversationActive) return;
           this.touchActivity();
           this.setStatus('listening', `"${interim}"`);
         },
         onFinal: (finalText) => {
-          if (!this.active) return;
+          if (!this.active || !this.conversationActive) return;
           this.wakeAwaitingCommand = false;
           void this.handleFallbackUtterance(finalText);
         },
@@ -881,21 +1062,24 @@ export class VoiceOrchestrator {
           if (!this.active) return;
           this.callbacks?.onError(err, 'STT_ERROR');
           if (this.config?.listeningMode === 'push-to-talk') {
-            this.stop();
+            this.endConversation();
           }
         },
         onEnd: () => {
-          if (!this.active || this.status === 'thinking' || this.status === 'speaking') return;
+          if (
+            !this.active ||
+            !this.conversationActive ||
+            this.status === 'thinking' ||
+            this.status === 'speaking'
+          ) {
+            return;
+          }
           if (this.config?.listeningMode === 'push-to-talk') {
-            this.stop();
-          } else if (this.config?.listeningMode === 'conversation') {
+            this.endConversation();
+          } else if (!isTimeoutExpired(this.lastActivityMs, Date.now(), this.config?.inactivityTimeoutSec ?? 45)) {
             this.captureBrowserCommand();
-          } else if (this.config?.listeningMode === 'wake-word') {
-            if (!isTimeoutExpired(this.lastActivityMs, Date.now(), this.config.inactivityTimeoutSec)) {
-              this.captureBrowserCommand();
-            } else {
-              this.returnToWakeStandby();
-            }
+          } else {
+            this.endConversation('Inactivity timeout · Returning to wake-word standby.');
           }
         },
       },
@@ -905,6 +1089,43 @@ export class VoiceOrchestrator {
 
   private async handleFallbackUtterance(text: string) {
     if (!this.active || !this.config || !this.callbacks) return;
+
+    // Intercept configured sleep/goodbye commands locally BEFORE hitting OpenRouter
+    const sleepMatch = detectSleepCommand(text, this.config.sleepCommands);
+    if (sleepMatch.matched) {
+      this.callbacks.onAudioLevel(0);
+      this.wakeAwaitingCommand = false;
+      const canReturnStandby =
+        this.config.masterMicEnabled && this.config.wakeWordEnabled;
+
+      if (this.config.autoResponsePlayback) {
+        this.speakingGuard = true;
+        this.setStatus(
+          'speaking',
+          canReturnStandby ? 'Returning to wake-word standby.' : 'Goodbye.',
+        );
+        await this.speakWithPreferredEngine(
+          canReturnStandby ? 'Going back to standby.' : 'Goodbye.',
+          {
+            rate: this.config.speechPace,
+            pitch: 0.94,
+            volume: this.config.voiceVolume,
+            lang: this.config.preferredLanguage === 'auto' ? 'en-GB' : this.config.preferredLanguage,
+            onAmplitude: (lvl) => this.callbacks?.onAudioLevel(lvl),
+          },
+        );
+        this.speakingGuard = false;
+      }
+
+      if (!this.active) return;
+      if (canReturnStandby) {
+        this.returnToWakeStandby('Standby · Say "Jarvis" anytime.');
+      } else {
+        this.stop();
+      }
+      return;
+    }
+
     const detected = detectSpokenLanguage(
       text,
       this.config.preferredLanguage,
@@ -914,18 +1135,13 @@ export class VoiceOrchestrator {
     this.callbacks.onAudioLevel(0);
 
     const result = await this.callbacks.onFallbackUserUtterance(text, detected.code);
-    if (!this.active) return;
+    if (!this.active || !this.conversationActive) return;
 
     if (!result) {
       this.setStatus('error', 'Unable to get a response.');
       if (this.config.listeningMode === 'push-to-talk') {
-        this.stop();
+        this.endConversation();
       }
-      return;
-    }
-
-    if (this.config.listeningMode === 'wake-word' && /\b(goodbye|bye|sleep|go to sleep|standby|stop listening)\b/i.test(text)) {
-      this.returnToWakeStandby();
       return;
     }
 
@@ -956,10 +1172,10 @@ export class VoiceOrchestrator {
       this.speakingGuard = false;
     }
 
-    if (!this.active) return;
+    if (!this.active || !this.conversationActive) return;
     this.touchActivity();
     if (this.config.listeningMode === 'push-to-talk') {
-      this.stop();
+      this.endConversation();
     } else {
       this.captureBrowserCommand();
     }
@@ -979,19 +1195,22 @@ export class VoiceOrchestrator {
 
     window.setTimeout(() => {
       this.bargeInInProgress = false;
-      if (!this.active) return;
+      if (!this.active || !this.conversationActive) return;
       if (this.transport === 'browser-voice') {
         this.captureBrowserCommand();
       }
     }, 140);
   }
 
-  /** Hard kill switch: stops microphone, recognition, TTS, and timers immediately. */
+  /** Hard kill switch: stops microphone, recognition, TTS, wake-word standby, and timers immediately. */
   stop(): void {
     this.active = false;
     this.speakingGuard = false;
     this.bargeInInProgress = false;
     this.wakeAwaitingCommand = false;
+    this.setConversationActive(false);
+    this.setWakeStandbyActive(false);
+    this.unbindVisibilityListener();
     this.stopInactivityMonitor();
     this.stt.stop();
     this.tts.cancel();

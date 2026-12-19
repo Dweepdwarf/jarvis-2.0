@@ -154,6 +154,16 @@ function decryptSecret(entry: EncryptedEntry, saltHex: string): string | null {
 export function maskSecretKey(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
+  if (/^postgres(?:ql)?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const dbName = parsed.pathname.replace(/^\//, '') || 'neondb';
+      const user = parsed.username ? `${parsed.username.slice(0, 2)}•••` : 'user';
+      return `postgresql://${user}:••••@${parsed.hostname}/${dbName}`;
+    } catch {
+      return 'postgresql://••••';
+    }
+  }
   const tail = trimmed.slice(-4);
   if (trimmed.startsWith('sk-or-') && trimmed.length >= 12) {
     return `sk-or-••••••••${tail}`;
@@ -178,6 +188,13 @@ export function getEnvFallbackSecret(provider: CredentialProviderId): string | n
   if (provider === 'elevenlabs') {
     const val = (process.env.ELEVENLABS_API_KEY ?? '').trim();
     if (!val || val === 'MY_ELEVENLABS_API_KEY' || val.toLowerCase().startsWith('your_')) {
+      return null;
+    }
+    return val;
+  }
+  if (provider === 'neon') {
+    const val = (process.env.NEON_DATABASE_URL ?? '').trim();
+    if (!val || val.toLowerCase().startsWith('your_') || !/^postgres(?:ql)?:\/\//i.test(val)) {
       return null;
     }
     return val;

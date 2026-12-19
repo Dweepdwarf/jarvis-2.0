@@ -79,7 +79,7 @@ test('selectRelevantMemories retrieves only matching notes and respects budget',
       title: 'JARVIS Desktop Companion',
       content: 'Building a personal AI desktop companion.',
       projectGoal: 'Voice + memory assistant on Windows 11',
-      projectDecisions: 'Use Cloud SQL PostgreSQL with Drizzle ORM',
+      projectDecisions: 'Use Neon PostgreSQL with local SQLite and Drizzle ORM',
       projectProgress: 'Phase 1 OpenRouter chat completed',
       projectNextSteps: 'Verify Phase 2 memory retrieval',
       sourceLabel: 'Chat',
@@ -154,7 +154,7 @@ test('detectProjectContinuationIntent and selectMatchingProject resume the right
       purpose: 'Desktop assistant with OpenRouter',
       requirements: 'Windows 11 support',
       goals: 'Seamless voice UX',
-      decisions: 'Use Cloud SQL',
+      decisions: 'Use Neon PostgreSQL',
       problems: 'Mic permissions',
       previousAttempts: 'Tested browser API',
       currentProgress: 'Memory rebuild complete',
@@ -235,20 +235,20 @@ test('formatEmotionalMemoryContext frames cues as tentative and excludes unappro
 test('scoreWeightedMemory boosts higher-importance and frequently retrieved matching items', () => {
   const nowIso = new Date().toISOString();
   const low = scoreWeightedMemory({
-    title: 'Cloud SQL setup',
+    title: 'Neon PostgreSQL setup',
     content: 'Database notes',
     importance: 0.3,
     retrievalCount: 0,
     updatedAtIso: nowIso,
-    query: 'Cloud SQL',
+    query: 'Neon PostgreSQL',
   });
   const high = scoreWeightedMemory({
-    title: 'Cloud SQL setup',
+    title: 'Neon PostgreSQL setup',
     content: 'Database notes',
     importance: 0.95,
     retrievalCount: 8,
     updatedAtIso: nowIso,
-    query: 'Cloud SQL',
+    query: 'Neon PostgreSQL',
   });
   assert.ok(high > low);
 });

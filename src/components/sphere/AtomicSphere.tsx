@@ -2,11 +2,19 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { getEmotionProfile } from '../../controllers/EmotionController';
 import { getSphereStateProfile } from '../../controllers/SphereStateController';
+import {
+  AUTONOMOUS_EMOTION_PALETTES,
+  SIGNATURE_PURPLE_PALETTE,
+  SPHERE_LAYER_META,
+} from '../../services/colorIntelligence';
 import { normalizeCustomPalette } from '../../services/spherePalette';
 import type {
   EmotionKey,
   ParticleQuality,
+  SphereAppearanceConfig,
+  SphereColorMode,
   SphereCustomPalette,
+  SphereLayerKey,
   SphereState,
 } from '../../types/jarvis';
 import { createOrbitalSystem } from './OrbitalSystem';
@@ -20,8 +28,12 @@ export interface AtomicSphereProps {
   brightness?: number;
   sphereOpacity?: number;
   energyPulse?: number;
-  colorMode?: 'emotion' | 'custom';
+  colorMode?: SphereColorMode;
   customPalette?: SphereCustomPalette;
+  appearance?: SphereAppearanceConfig;
+  blendEmotion?: EmotionKey | null;
+  blendAmount?: number;
+  performanceMode?: boolean;
   particleQuality?: ParticleQuality;
   reducedMotion?: boolean;
   mouseSensitivity?: number;
@@ -37,16 +49,38 @@ export interface AtomicSphereProps {
   className?: string;
 }
 
-// Module-scoped reusable Color instances to guarantee zero GC inside animation loop
-const _targetPrimary = new THREE.Color();
-const _targetSecondary = new THREE.Color();
-const _targetHighlight = new THREE.Color();
-const _targetCore = new THREE.Color();
-const _targetOrbit = new THREE.Color();
+// Module-scoped reusable Color/HSL scratch instances (zero GC in render loop)
+const _hslScratch = { h: 0, s: 0, l: 0 };
 const _alertRed = new THREE.Color('#DC2626');
 const _alertDark = new THREE.Color('#7F1D1D');
 const _alertCore = new THREE.Color('#EF4444');
 const _alertOrbit = new THREE.Color('#FCA5A5');
+const _blendColor = new THREE.Color();
+const _targetGrad0 = new THREE.Color();
+const _targetGrad1 = new THREE.Color();
+const _targetGrad2 = new THREE.Color();
+const _targetGrad3 = new THREE.Color();
+
+const _layerTargets: Record<SphereLayerKey, THREE.Color> = {
+  core: new THREE.Color('#A78BFA'),
+  innerParticles: new THREE.Color('#A78BFA'),
+  middleParticles: new THREE.Color('#7C3AED'),
+  outerParticles: new THREE.Color('#2E1065'),
+  orbitalRings: new THREE.Color('#C4B5FD'),
+  orbitalParticles: new THREE.Color('#E9D5FF'),
+  connectingLines: new THREE.Color('#7C3AED'),
+  floatingParticles: new THREE.Color('#C4B5FD'),
+  highlights: new THREE.Color('#E9D5FF'),
+  outerGlow: new THREE.Color('#2E1065'),
+  energyWaves: new THREE.Color('#E9D5FF'),
+  envLighting: new THREE.Color('#7C3AED'),
+};
+
+function applySaturation(color: THREE.Color, mult: number) {
+  if (Math.abs(mult - 1) < 0.01) return;
+  color.getHSL(_hslScratch);
+  color.setHSL(_hslScratch.h, THREE.MathUtils.clamp(_hslScratch.s * mult, 0, 1), _hslScratch.l);
+}
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -63,6 +97,84 @@ function detectSoftwareWebGL(): boolean {
   }
 }
 
+function resolvePaletteForMode(
+  mode: SphereColorMode,
+  emotion: EmotionKey,
+  customPalette: SphereCustomPalette | undefined,
+  appearance: SphereAppearanceConfig | undefined,
+  blendEmotion: EmotionKey | null | undefined,
+  blendAmount: number,
+): SphereCustomPalette {
+  const emo = getEmotionProfile(emotion);
+
+  // Locked or explicit user/command palettes take priority over emotions
+  const isLocked = Boolean(appearance?.locked);
+  const isExplicitCustom =
+    isLocked ||
+    mode === 'custom' ||
+    mode === 'single' ||
+    mode === 'dual' ||
+    mode === 'multi' ||
+    mode === 'gradient';
+
+  if (isExplicitCustom && customPalette) {
+    return normalizeCustomPalette(customPalette, SIGNATURE_PURPLE_PALETTE);
+  }
+
+  // Raw EmotionController mode (when explicitly requested)
+  if (mode === 'emotion') {
+    const base: SphereCustomPalette = {
+      primary: emo.primary,
+      secondary: emo.secondary,
+      highlight: emo.highlight,
+      core: emo.core,
+      orbit: emo.orbit,
+    };
+    return base;
+  }
+
+  // Automatic / autonomous mode: harmonised Obsidian Violet baseline + expressive emotional palettes
+  const autoPreset = AUTONOMOUS_EMOTION_PALETTES[emotion]?.palette;
+  const base: SphereCustomPalette = autoPreset
+    ? { ...autoPreset }
+    : emotion === 'neutral'
+      ? { ...SIGNATURE_PURPLE_PALETTE }
+      : {
+          primary: emo.primary,
+          secondary: emo.secondary,
+          highlight: emo.highlight,
+          core: emo.core,
+          orbit: emo.orbit,
+        };
+
+  if (blendEmotion && blendEmotion !== emotion && blendAmount > 0.01) {
+    const secPreset = AUTONOMOUS_EMOTION_PALETTES[blendEmotion]?.palette;
+    const secEmo = getEmotionProfile(blendEmotion);
+    const sec: SphereCustomPalette = secPreset
+      ? secPreset
+      : {
+          primary: secEmo.primary,
+          secondary: secEmo.secondary,
+          highlight: secEmo.highlight,
+          core: secEmo.core,
+          orbit: secEmo.orbit,
+        };
+    const mix = (a: string, b: string) => {
+      _blendColor.set(a).lerp(_targetGrad0.set(b), THREE.MathUtils.clamp(blendAmount, 0, 1));
+      return `#${_blendColor.getHexString()}`;
+    };
+    return {
+      primary: mix(base.primary, sec.primary),
+      secondary: mix(base.secondary, sec.secondary),
+      highlight: mix(base.highlight, sec.highlight),
+      core: mix(base.core, sec.core),
+      orbit: mix(base.orbit, sec.orbit),
+    };
+  }
+
+  return base;
+}
+
 export const AtomicSphere: React.FC<AtomicSphereProps> = ({
   emotion,
   state,
@@ -71,8 +183,12 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
   brightness = 1.05,
   sphereOpacity = 1,
   energyPulse = 1,
-  colorMode = 'emotion',
+  colorMode = 'automatic',
   customPalette,
+  appearance,
+  blendEmotion,
+  blendAmount = 0.35,
+  performanceMode = false,
   particleQuality = 'high',
   reducedMotion = false,
   mouseSensitivity = 1,
@@ -89,7 +205,11 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
   const [webglUnavailable, setWebglUnavailable] = useState(false);
   const [isGrabbing, setIsGrabbing] = useState(false);
 
-  // Store reactive props in refs so React UI updates never rebuild the WebGL context
+  const effectiveMode: SphereColorMode = appearance?.mode ?? colorMode;
+  const effectiveBlendEmotion = blendEmotion !== undefined ? blendEmotion : appearance?.blendEmotion;
+  const effectiveBlendAmount = blendAmount ?? appearance?.blendAmount ?? 0.35;
+  const effectivePerf = performanceMode || Boolean(appearance?.performanceMode);
+
   const livePropsRef = useRef({
     emotion,
     state,
@@ -98,8 +218,12 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
     brightness,
     sphereOpacity,
     energyPulse,
-    colorMode,
+    colorMode: effectiveMode,
     customPalette,
+    appearance,
+    blendEmotion: effectiveBlendEmotion,
+    blendAmount: effectiveBlendAmount,
+    performanceMode: effectivePerf,
     reducedMotion,
     mouseSensitivity,
     cursorFollow,
@@ -120,8 +244,12 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
       brightness,
       sphereOpacity,
       energyPulse,
-      colorMode,
+      colorMode: effectiveMode,
       customPalette,
+      appearance,
+      blendEmotion: effectiveBlendEmotion,
+      blendAmount: effectiveBlendAmount,
+      performanceMode: effectivePerf,
       reducedMotion,
       mouseSensitivity,
       cursorFollow,
@@ -140,8 +268,12 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
     brightness,
     sphereOpacity,
     energyPulse,
-    colorMode,
+    effectiveMode,
     customPalette,
+    appearance,
+    effectiveBlendEmotion,
+    effectiveBlendAmount,
+    effectivePerf,
     reducedMotion,
     mouseSensitivity,
     cursorFollow,
@@ -153,7 +285,11 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
     variant,
   ]);
 
-  const activeQuality = variant === 'compact' ? 'balanced' : particleQuality;
+  const activeQuality: ParticleQuality = effectivePerf
+    ? 'balanced'
+    : variant === 'compact'
+      ? 'balanced'
+      : particleQuality;
 
   useEffect(() => {
     const container = mountRef.current;
@@ -164,7 +300,7 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
 
     try {
       renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftwareGl,
+        antialias: !isSoftwareGl && !livePropsRef.current.performanceMode,
         alpha: true,
         powerPreference: 'high-performance',
       });
@@ -173,7 +309,9 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
       return;
     }
 
-    const pixelRatio = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+    const pixelRatio = isSoftwareGl
+      ? 1
+      : Math.min(window.devicePixelRatio || 1, livePropsRef.current.performanceMode ? 1.25 : 2);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
@@ -207,22 +345,34 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
 
     const initialEmotion = getEmotionProfile(livePropsRef.current.emotion);
     const initialState = getSphereStateProfile(livePropsRef.current.state);
-    const initialCustom =
-      livePropsRef.current.colorMode === 'custom' && livePropsRef.current.customPalette
-        ? normalizeCustomPalette(livePropsRef.current.customPalette, {
-            primary: initialEmotion.primary,
-            secondary: initialEmotion.secondary,
-            highlight: initialEmotion.highlight,
-            core: initialEmotion.core,
-            orbit: initialEmotion.orbit,
-          })
-        : null;
+    const initialPalette = resolvePaletteForMode(
+      livePropsRef.current.colorMode,
+      livePropsRef.current.emotion,
+      livePropsRef.current.customPalette,
+      livePropsRef.current.appearance,
+      livePropsRef.current.blendEmotion,
+      livePropsRef.current.blendAmount,
+    );
 
-    const currentPrimary = new THREE.Color(initialCustom ? initialCustom.primary : initialEmotion.primary);
-    const currentSecondary = new THREE.Color(initialCustom ? initialCustom.secondary : initialEmotion.secondary);
-    const currentHighlight = new THREE.Color(initialCustom ? initialCustom.highlight : initialEmotion.highlight);
-    const currentCore = new THREE.Color(initialCustom ? initialCustom.core : initialEmotion.core);
-    const currentOrbit = new THREE.Color(initialCustom ? initialCustom.orbit : initialEmotion.orbit);
+    const layerColors: Record<SphereLayerKey, THREE.Color> = {
+      core: new THREE.Color(initialPalette.core),
+      innerParticles: new THREE.Color(initialPalette.core),
+      middleParticles: new THREE.Color(initialPalette.primary),
+      outerParticles: new THREE.Color(initialPalette.secondary),
+      orbitalRings: new THREE.Color(initialPalette.orbit),
+      orbitalParticles: new THREE.Color(initialPalette.highlight),
+      connectingLines: new THREE.Color(initialPalette.primary),
+      floatingParticles: new THREE.Color(initialPalette.orbit),
+      highlights: new THREE.Color(initialPalette.highlight),
+      outerGlow: new THREE.Color(initialPalette.secondary),
+      energyWaves: new THREE.Color(initialPalette.highlight),
+      envLighting: new THREE.Color(initialPalette.primary),
+    };
+
+    const currentGrad0 = new THREE.Color(initialPalette.secondary);
+    const currentGrad1 = new THREE.Color(initialPalette.primary);
+    const currentGrad2 = new THREE.Color(initialPalette.core);
+    const currentGrad3 = new THREE.Color(initialPalette.highlight);
 
     let currentExpansion = initialState.expansion * initialEmotion.physics.expansionModifier;
     let currentInwardPull = initialState.inwardPull + initialEmotion.physics.inwardBias;
@@ -240,13 +390,11 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
     let currentAudio = livePropsRef.current.audioLevel;
     let currentDisintegrate = livePropsRef.current.disintegration;
 
-    // Expressive pointer parallax
     let pointerX = 0;
     let pointerY = 0;
     let dampedPointerX = 0;
     let dampedPointerY = 0;
 
-    // Direct 3D drag rotation + inertia + Shift-drag pan + pinch zoom
     let userRotX = 0;
     let userRotY = 0;
     let velRotX = 0;
@@ -302,11 +450,7 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
         const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
         if (lastPinchDist > 0) {
           const delta = (dist - lastPinchDist) * 0.0042;
-          const next = THREE.MathUtils.clamp(
-            livePropsRef.current.disintegration + delta,
-            0,
-            1,
-          );
+          const next = THREE.MathUtils.clamp(livePropsRef.current.disintegration + delta, 0, 1);
           livePropsRef.current.onDisintegrationChange?.(next);
         }
         lastPinchDist = dist;
@@ -340,9 +484,7 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
       } catch {
         // Ignore
       }
-      if (activePointers.size < 2) {
-        lastPinchDist = 0;
-      }
+      if (activePointers.size < 2) lastPinchDist = 0;
       if (activePointers.size === 0) {
         dragging = false;
         panMode = false;
@@ -350,16 +492,11 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
       }
     };
 
-    // Scroll gesture directly disintegrates and reassembles the atoms
     const onWheel = (e: WheelEvent) => {
       if (!livePropsRef.current.interactive) return;
       e.preventDefault();
       const delta = e.deltaY * 0.0014;
-      const next = THREE.MathUtils.clamp(
-        livePropsRef.current.disintegration + delta,
-        0,
-        1,
-      );
+      const next = THREE.MathUtils.clamp(livePropsRef.current.disintegration + delta, 0, 1);
       livePropsRef.current.onDisintegrationChange?.(next);
     };
 
@@ -375,9 +512,7 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
     };
 
     const onContextMenu = (e: MouseEvent) => {
-      if (livePropsRef.current.interactive) {
-        e.preventDefault();
-      }
+      if (livePropsRef.current.interactive) e.preventDefault();
     };
 
     window.addEventListener('pointermove', handleGlobalPointerMove, { passive: true });
@@ -453,75 +588,124 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
       lastNow = now;
 
       const p = livePropsRef.current;
+      const ap = p.appearance;
       const emo = getEmotionProfile(p.emotion);
       const st = getSphereStateProfile(p.state);
       const isReduced = p.reducedMotion || Boolean(prefersReducedQuery?.matches);
 
+      const globalSpeed = ap?.orbitalSpeed ?? 1;
+      const animIntensity = (ap?.animationIntensity ?? 1) * (p.performanceMode ? 0.85 : 1);
+      const glowMult = ap?.glowIntensity ?? 1;
+      const densityMult = ap?.particleDensity ?? 1;
+      const transSpeed = ap?.transitionSpeed ?? 1;
+
       const speedFactor =
-        p.animationSpeed * emo.speedMultiplier * st.speedMultiplier * (isReduced ? 0.22 : 1);
+        p.animationSpeed *
+        globalSpeed *
+        emo.speedMultiplier *
+        st.speedMultiplier *
+        (isReduced ? 0.22 : 1);
       elapsedSimTime += rawDelta * speedFactor;
 
-      const colorLambda = isReduced ? 12 : 9.0;
-      const activeCustom =
-        p.colorMode === 'custom' && p.customPalette
-          ? normalizeCustomPalette(p.customPalette, {
-              primary: emo.primary,
-              secondary: emo.secondary,
-              highlight: emo.highlight,
-              core: emo.core,
-              orbit: emo.orbit,
-            })
-          : null;
-      _targetPrimary.set(activeCustom ? activeCustom.primary : emo.primary);
-      _targetSecondary.set(activeCustom ? activeCustom.secondary : emo.secondary);
-      _targetHighlight.set(activeCustom ? activeCustom.highlight : emo.highlight);
-      _targetCore.set(activeCustom ? activeCustom.core : emo.core);
-      _targetOrbit.set(activeCustom ? activeCustom.orbit : emo.orbit);
+      const activePalette = resolvePaletteForMode(
+        p.colorMode,
+        p.emotion,
+        p.customPalette,
+        ap,
+        p.blendEmotion,
+        p.blendAmount,
+      );
 
-      if (p.state === 'error') {
-        _targetPrimary.lerp(_alertRed, 0.72);
-        _targetSecondary.lerp(_alertDark, 0.78);
-        _targetCore.lerp(_alertCore, 0.82);
-        _targetOrbit.lerp(_alertOrbit, 0.7);
+      const useLayerOverrides =
+        Boolean(ap?.layers) &&
+        (Boolean(ap?.locked) ||
+          p.colorMode === 'custom' ||
+          p.colorMode === 'single' ||
+          p.colorMode === 'dual' ||
+          p.colorMode === 'multi' ||
+          p.colorMode === 'gradient');
+
+      const colorLambda = (isReduced ? 12 : 7.2) * transSpeed;
+      const blend = 1 - Math.exp(-colorLambda * rawDelta);
+
+      for (const meta of SPHERE_LAYER_META) {
+        const layerCfg = ap?.layers?.[meta.key];
+        const targetCol = _layerTargets[meta.key];
+        const targetHex = useLayerOverrides && layerCfg?.color
+          ? layerCfg.color
+          : activePalette[meta.paletteSlot];
+        targetCol.set(targetHex);
+        if (layerCfg) {
+          applySaturation(targetCol, layerCfg.saturation);
+        }
       }
 
-      const blend = 1 - Math.exp(-colorLambda * rawDelta);
-      currentPrimary.lerp(_targetPrimary, blend);
-      currentSecondary.lerp(_targetSecondary, blend);
-      currentHighlight.lerp(_targetHighlight, blend);
-      currentCore.lerp(_targetCore, blend);
-      currentOrbit.lerp(_targetOrbit, blend);
+      if (p.state === 'error') {
+        _layerTargets.middleParticles.lerp(_alertRed, 0.72);
+        _layerTargets.outerParticles.lerp(_alertDark, 0.78);
+        _layerTargets.core.lerp(_alertCore, 0.82);
+        _layerTargets.orbitalRings.lerp(_alertOrbit, 0.7);
+      }
 
+      for (const meta of SPHERE_LAYER_META) {
+        layerColors[meta.key].lerp(_layerTargets[meta.key], blend);
+      }
+
+      // Gradient stops
+      const stops = ap?.gradientStops;
+      const isGradMode = p.colorMode === 'gradient';
+      if (isGradMode && stops && stops.length >= 2) {
+        _targetGrad0.set(stops[0]);
+        _targetGrad1.set(stops[Math.min(1, stops.length - 1)]);
+        _targetGrad2.set(stops[Math.min(2, stops.length - 1)]);
+        _targetGrad3.set(stops[stops.length - 1]);
+      } else {
+        _targetGrad0.set(activePalette.secondary);
+        _targetGrad1.set(activePalette.primary);
+        _targetGrad2.set(activePalette.core);
+        _targetGrad3.set(activePalette.highlight);
+      }
+      currentGrad0.lerp(_targetGrad0, blend);
+      currentGrad1.lerp(_targetGrad1, blend);
+      currentGrad2.lerp(_targetGrad2, blend);
+      currentGrad3.lerp(_targetGrad3, blend);
+
+      const gradModeNum = !isGradMode
+        ? 0
+        : ap?.gradientMode === 'linear'
+          ? 2
+          : ap?.gradientMode === 'animated'
+            ? 3
+            : 1;
+      const gradMix = isGradMode ? 0.72 : 0.0;
+
+      // Physics damping
+      const dampRate = 3.0 * transSpeed;
       const targetExpansion = st.expansion * emo.physics.expansionModifier;
       const targetInwardPull = st.inwardPull + emo.physics.inwardBias;
-      const targetOrbitSpeed = st.orbitSpeed * emo.physics.orbitSpeedModifier;
+      const targetOrbitSpeed = st.orbitSpeed * emo.physics.orbitSpeedModifier * globalSpeed;
       const targetDim = st.dimFactor * emo.physics.brightnessModifier;
 
-      currentExpansion = THREE.MathUtils.damp(currentExpansion, targetExpansion, 3.0, rawDelta);
-      currentInwardPull = THREE.MathUtils.damp(currentInwardPull, targetInwardPull, 3.0, rawDelta);
-      currentTurbulence = THREE.MathUtils.damp(currentTurbulence, emo.turbulence, 2.8, rawDelta);
+      currentExpansion = THREE.MathUtils.damp(currentExpansion, targetExpansion, dampRate, rawDelta);
+      currentInwardPull = THREE.MathUtils.damp(currentInwardPull, targetInwardPull, dampRate, rawDelta);
+      currentTurbulence = THREE.MathUtils.damp(currentTurbulence, emo.turbulence, 2.8 * transSpeed, rawDelta);
       currentWave = THREE.MathUtils.damp(
         currentWave,
         Math.max(st.waveStrength, emo.waveIntensity * 0.58),
-        3.2,
+        3.2 * transSpeed,
         rawDelta,
       );
-      currentCoreBright = THREE.MathUtils.damp(currentCoreBright, st.coreBrightness, 3.2, rawDelta);
+      currentCoreBright = THREE.MathUtils.damp(currentCoreBright, st.coreBrightness, 3.2 * transSpeed, rawDelta);
       currentConnOpacity = THREE.MathUtils.damp(
         currentConnOpacity,
-        st.connectionOpacity,
-        3.2,
+        st.connectionOpacity * (ap?.layers?.connectingLines?.opacity ?? 0.72) * 1.15,
+        3.2 * transSpeed,
         rawDelta,
       );
-      currentOrbitSpeed = THREE.MathUtils.damp(currentOrbitSpeed, targetOrbitSpeed, 2.8, rawDelta);
-      currentDim = THREE.MathUtils.damp(currentDim, targetDim, 2.6, rawDelta);
+      currentOrbitSpeed = THREE.MathUtils.damp(currentOrbitSpeed, targetOrbitSpeed, 2.8 * transSpeed, rawDelta);
+      currentDim = THREE.MathUtils.damp(currentDim, targetDim, 2.6 * transSpeed, rawDelta);
       currentSpread = THREE.MathUtils.damp(currentSpread, emo.physics.particleSpread, 2.8, rawDelta);
-      currentRegularity = THREE.MathUtils.damp(
-        currentRegularity,
-        emo.physics.orbitalRegularity,
-        2.8,
-        rawDelta,
-      );
+      currentRegularity = THREE.MathUtils.damp(currentRegularity, emo.physics.orbitalRegularity, 2.8, rawDelta);
       currentPulseRate = THREE.MathUtils.damp(currentPulseRate, emo.pulseRate, 2.8, rawDelta);
       const pulseMultiplier = THREE.MathUtils.clamp(p.energyPulse ?? 1, 0.3, 1.8);
       currentPulseAmp = THREE.MathUtils.damp(
@@ -538,6 +722,7 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
         4.2,
         rawDelta,
       );
+
       const nextOpacity = THREE.MathUtils.clamp(p.sphereOpacity ?? 1, 0.35, 1);
       if (Math.abs(nextOpacity - lastOpacity) > 0.001) {
         renderer.domElement.style.opacity = String(nextOpacity);
@@ -545,7 +730,6 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
       }
       camera.position.z = baseCameraZ;
 
-      // Apply angular momentum / friction after releasing drag
       if (!dragging) {
         const friction = Math.exp(-3.4 * rawDelta);
         velRotX *= friction;
@@ -554,7 +738,6 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
         userRotX = THREE.MathUtils.clamp(userRotX + velRotX, -Math.PI * 0.9, Math.PI * 0.9);
       }
 
-      // Expressive cursor follow & movement
       const followRange = p.interactive ? 1.4 : 1.0;
       const targetPx = p.cursorFollow ? pointerX * p.mouseSensitivity * followRange : 0;
       const targetPy = p.cursorFollow ? pointerY * p.mouseSensitivity * followRange : 0;
@@ -563,9 +746,9 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
       panX = THREE.MathUtils.damp(panX, targetPanX, 6.0, rawDelta);
       panY = THREE.MathUtils.damp(panY, targetPanY, 6.0, rawDelta);
 
-      const motionMult = isReduced ? 0.14 : 1;
+      const motionMult = (isReduced ? 0.14 : 1) * animIntensity;
       if (!dragging) {
-        autoSpinY += rawDelta * 0.18 * st.orbitSpeed * motionMult;
+        autoSpinY += rawDelta * 0.18 * st.orbitSpeed * globalSpeed * motionMult;
       }
 
       rootGroup.rotation.y = autoSpinY + userRotY + dampedPointerX * 0.14;
@@ -573,23 +756,79 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
         userRotX + dampedPointerY * 0.34 + Math.sin(elapsedSimTime * 0.28) * 0.08 * motionMult;
       rootGroup.rotation.z = -dampedPointerX * 0.18;
 
-      // Wider elastic floating movement across the viewport
-      const heroLiftY = p.variant === 'hero' ? 0.34 : 0;
-      rootGroup.position.x = panX + dampedPointerX * (p.interactive ? 0.38 : 0.16);
+      const heroLiftY = p.variant === 'hero' ? 0.28 : 0;
+      rootGroup.position.x = panX + dampedPointerX * (p.interactive ? 0.36 : 0.16);
       rootGroup.position.y =
         heroLiftY +
         panY -
-        dampedPointerY * (p.interactive ? 0.28 : 0.12) +
-        Math.sin(elapsedSimTime * 0.65) * 0.055 * motionMult;
+        dampedPointerY * (p.interactive ? 0.26 : 0.12) +
+        Math.sin(elapsedSimTime * 0.65) * 0.052 * motionMult;
       rootGroup.scale.setScalar(currentScale * (p.variant === 'compact' ? 0.96 : 1.0));
 
       const pointScale = p.variant === 'compact' ? 1.5 : p.variant === 'preview' ? 1.2 : 1.12;
+      const L = ap?.layers;
 
       particles.update({
         time: elapsedSimTime,
-        primary: currentPrimary,
-        secondary: currentSecondary,
-        highlight: currentHighlight,
+        primary: layerColors.middleParticles,
+        secondary: layerColors.outerParticles,
+        highlight: layerColors.highlights,
+        innerLayer: {
+          color: layerColors.innerParticles,
+          brightness: L?.innerParticles?.brightness ?? 1.05,
+          opacity: L?.innerParticles?.opacity ?? 0.9,
+          glow: L?.innerParticles?.glowIntensity ?? 1.0,
+          density: L?.innerParticles?.density ?? 1.0,
+          speed: L?.innerParticles?.speed ?? 1.0,
+          animationIntensity: L?.innerParticles?.animationIntensity ?? 1.0,
+        },
+        middleLayer: {
+          color: layerColors.middleParticles,
+          brightness: L?.middleParticles?.brightness ?? 1.05,
+          opacity: L?.middleParticles?.opacity ?? 0.96,
+          glow: L?.middleParticles?.glowIntensity ?? 1.0,
+          density: L?.middleParticles?.density ?? 1.0,
+          speed: L?.middleParticles?.speed ?? 1.0,
+          animationIntensity: L?.middleParticles?.animationIntensity ?? 1.0,
+        },
+        outerLayer: {
+          color: layerColors.outerParticles,
+          brightness: L?.outerParticles?.brightness ?? 1.0,
+          opacity: L?.outerParticles?.opacity ?? 0.85,
+          glow: L?.outerParticles?.glowIntensity ?? 0.9,
+          density: L?.outerParticles?.density ?? 1.0,
+          speed: L?.outerParticles?.speed ?? 0.92,
+          animationIntensity: L?.outerParticles?.animationIntensity ?? 0.95,
+        },
+        floatingLayer: {
+          color: layerColors.floatingParticles,
+          brightness: L?.floatingParticles?.brightness ?? 0.9,
+          opacity: L?.floatingParticles?.opacity ?? 0.68,
+          glow: L?.floatingParticles?.glowIntensity ?? 0.75,
+          density: L?.floatingParticles?.density ?? 1.0,
+          speed: L?.floatingParticles?.speed ?? 0.85,
+          animationIntensity: L?.floatingParticles?.animationIntensity ?? 0.9,
+        },
+        highlightLayer: {
+          color: layerColors.highlights,
+          brightness: L?.highlights?.brightness ?? 1.15,
+          opacity: L?.highlights?.opacity ?? 0.92,
+          glow: L?.highlights?.glowIntensity ?? 1.0,
+          density: L?.highlights?.density ?? 1.0,
+          speed: L?.highlights?.speed ?? 1.0,
+          animationIntensity: L?.highlights?.animationIntensity ?? 1.0,
+        },
+        linkColor: layerColors.connectingLines,
+        linkBrightness: L?.connectingLines?.brightness ?? 0.95,
+        linkDensity: L?.connectingLines?.density ?? 1.0,
+        linkSpeed: L?.connectingLines?.speed ?? 1.0,
+        gradientMode: gradModeNum,
+        gradientMix: gradMix,
+        gradientSpeed: ap?.gradientSpeed ?? 0.55,
+        gradStop0: currentGrad0,
+        gradStop1: currentGrad1,
+        gradStop2: currentGrad2,
+        gradStop3: currentGrad3,
         expansion: currentExpansion,
         inwardPull: currentInwardPull,
         turbulence: currentTurbulence,
@@ -597,6 +836,9 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
         audioLevel: currentAudio,
         connectionOpacity: currentConnOpacity,
         brightness: p.brightness,
+        glowMultiplier: glowMult,
+        densityMultiplier: densityMult,
+        animationIntensity: animIntensity,
         dimFactor: currentDim,
         disintegrate: currentDisintegrate,
         particleSpread: currentSpread,
@@ -610,11 +852,65 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
       orbitals.update({
         time: elapsedSimTime,
         delta: rawDelta,
-        primary: currentPrimary,
-        secondary: currentSecondary,
-        highlight: currentHighlight,
-        core: currentCore,
-        orbitColor: currentOrbit,
+        primary: layerColors.middleParticles,
+        secondary: layerColors.outerParticles,
+        highlight: layerColors.highlights,
+        core: layerColors.core,
+        orbitColor: layerColors.orbitalRings,
+        coreLayer: {
+          color: layerColors.core,
+          brightness: L?.core?.brightness ?? 1.12,
+          opacity: L?.core?.opacity ?? 0.92,
+          glow: L?.core?.glowIntensity ?? 1.1,
+          speed: L?.core?.speed ?? 1.0,
+          rotation: L?.core?.rotation ?? 1.0,
+          animationIntensity: L?.core?.animationIntensity ?? 1.0,
+        },
+        ringsLayer: {
+          color: layerColors.orbitalRings,
+          brightness: L?.orbitalRings?.brightness ?? 1.0,
+          opacity: L?.orbitalRings?.opacity ?? 0.75,
+          glow: L?.orbitalRings?.glowIntensity ?? 0.85,
+          speed: L?.orbitalRings?.speed ?? 1.0,
+          rotation: L?.orbitalRings?.rotation ?? 1.0,
+          animationIntensity: L?.orbitalRings?.animationIntensity ?? 1.0,
+        },
+        beadsLayer: {
+          color: layerColors.orbitalParticles,
+          brightness: L?.orbitalParticles?.brightness ?? 1.15,
+          opacity: L?.orbitalParticles?.opacity ?? 0.95,
+          glow: L?.orbitalParticles?.glowIntensity ?? 1.05,
+          speed: L?.orbitalParticles?.speed ?? 1.0,
+          rotation: L?.orbitalParticles?.rotation ?? 1.0,
+          animationIntensity: L?.orbitalParticles?.animationIntensity ?? 1.0,
+        },
+        outerGlowLayer: {
+          color: layerColors.outerGlow,
+          brightness: L?.outerGlow?.brightness ?? 0.92,
+          opacity: L?.outerGlow?.opacity ?? 0.72,
+          glow: L?.outerGlow?.glowIntensity ?? 0.95,
+          speed: L?.outerGlow?.speed ?? 0.7,
+          rotation: L?.outerGlow?.rotation ?? 0.5,
+          animationIntensity: L?.outerGlow?.animationIntensity ?? 0.85,
+        },
+        energyWavesLayer: {
+          color: layerColors.energyWaves,
+          brightness: L?.energyWaves?.brightness ?? 1.05,
+          opacity: L?.energyWaves?.opacity ?? 0.78,
+          glow: L?.energyWaves?.glowIntensity ?? 1.0,
+          speed: L?.energyWaves?.speed ?? 1.0,
+          rotation: L?.energyWaves?.rotation ?? 1.0,
+          animationIntensity: L?.energyWaves?.animationIntensity ?? 1.0,
+        },
+        envLightingLayer: {
+          color: layerColors.envLighting,
+          brightness: L?.envLighting?.brightness ?? 0.95,
+          opacity: L?.envLighting?.opacity ?? 0.72,
+          glow: L?.envLighting?.glowIntensity ?? 0.85,
+          speed: L?.envLighting?.speed ?? 0.9,
+          rotation: L?.envLighting?.rotation ?? 0.8,
+          animationIntensity: L?.envLighting?.animationIntensity ?? 0.9,
+        },
         orbitSpeed: currentOrbitSpeed,
         coreBrightness: currentCoreBright,
         waveStrength: currentWave,
@@ -622,6 +918,8 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
         expansion: currentExpansion,
         dimFactor: currentDim,
         brightness: p.brightness,
+        glowMultiplier: glowMult,
+        animationIntensity: animIntensity,
         disintegrate: currentDisintegrate,
         orbitalRegularity: currentRegularity,
         pulseRate: currentPulseRate,
@@ -670,17 +968,15 @@ export const AtomicSphere: React.FC<AtomicSphereProps> = ({
   }, [activeQuality, variant]);
 
   if (webglUnavailable) {
+    const palette = resolvePaletteForMode(
+      effectiveMode,
+      emotion,
+      customPalette,
+      appearance,
+      effectiveBlendEmotion,
+      effectiveBlendAmount,
+    );
     const emo = getEmotionProfile(emotion);
-    const palette =
-      colorMode === 'custom' && customPalette
-        ? normalizeCustomPalette(customPalette, {
-            primary: emo.primary,
-            secondary: emo.secondary,
-            highlight: emo.highlight,
-            core: emo.core,
-            orbit: emo.orbit,
-          })
-        : emo;
     return (
       <div
         className={`relative flex items-center justify-center ${className}`}

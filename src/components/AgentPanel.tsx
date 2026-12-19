@@ -47,8 +47,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ agents }) => {
           <h1 className="text-[24px] font-medium tracking-[-0.02em] text-[#F2F2F5]">
             Agents
           </h1>
-          <p className="mt-1.5 max-w-[68ch] text-[14px] text-[#8B8B96]">
-            Specialised assistant slots prepared for future orchestration. All agents below are structural placeholders and are not connected to live models or external services.
+          <p className="mt-1.5 max-w-[70ch] text-[14px] text-[#8B8B96]">
+            Coordinated centrally by JARVIS Core so you talk to one assistant. Specialists backed by OpenRouter run sequentially with a conflict guard; OS automation and camera vision remain awaiting native/opt-in integration.
           </p>
         </header>
 
@@ -56,6 +56,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ agents }) => {
           {agents.map((agent) => {
             const Icon = ICON_MAP[agent.iconKey] ?? Sparkles;
             const expanded = expandedId === agent.id;
+            const runtimeLabel =
+              agent.status === 'Active'
+                ? 'Live via OpenRouter'
+                : agent.status === 'Local Ready'
+                  ? 'Local Ready'
+                  : 'Awaiting Integration';
             return (
               <div
                 key={agent.id}
@@ -70,8 +76,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ agents }) => {
                       <h2 className="text-[15px] font-medium text-[#F2F2F5]">
                         {agent.name}
                       </h2>
-                      <div className="mt-0.5 text-[12px] text-[#5C5C66]">
-                        {agent.status} · Placeholder
+                      <div className="mt-0.5 text-[12px] text-[#6B6B76]">
+                        {runtimeLabel}
+                        {agent.currentTask ? ` · ${agent.currentTask}` : ''}
                       </div>
                     </div>
                   </div>
@@ -96,7 +103,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ agents }) => {
                 </p>
 
                 <div className="mt-3 text-[12px] text-[#5C5C66]">
-                  Planned scope: <span className="text-[#A1A1AA]">{agent.plannedCapability}</span>
+                  Scope: <span className="text-[#A1A1AA]">{agent.plannedCapability}</span>
                 </div>
 
                 {expanded && (

@@ -6,11 +6,21 @@ import type {
 import { authFetch, optionalAuthHeaders } from '../lib/firebase';
 import { normalizeEmotion } from './chatHelpers';
 import type {
+  AgentCollaborationPlan,
+  AutonomousTaskKind,
+  AutonomousTaskRecord,
+  ClientSituationalState,
   EmotionAnalysis,
   EmotionKey,
+  GoalPlan,
   MemoryCategory,
   MemoryItem,
   PendingSensitiveMemory,
+  ProactiveInsight,
+  QualityReview,
+  SelfAwarenessSnapshot,
+  SelfImprovementProposal,
+  TransparencyBlock,
 } from '../types/jarvis';
 import type {
   CredentialProviderId,
@@ -115,6 +125,22 @@ function mapPayloadToResponse(payload: Record<string, unknown>): AssistantModelR
       payload.memoryStatus === 'error'
         ? payload.memoryStatus
         : undefined,
+    collaboration:
+      payload.collaboration && typeof payload.collaboration === 'object'
+        ? (payload.collaboration as AgentCollaborationPlan)
+        : undefined,
+    goalPlan:
+      payload.goalPlan && typeof payload.goalPlan === 'object'
+        ? (payload.goalPlan as GoalPlan)
+        : undefined,
+    qualityReview:
+      payload.qualityReview && typeof payload.qualityReview === 'object'
+        ? (payload.qualityReview as QualityReview)
+        : undefined,
+    transparency:
+      payload.transparency && typeof payload.transparency === 'object'
+        ? (payload.transparency as TransparencyBlock)
+        : undefined,
   };
 }
 
@@ -139,6 +165,7 @@ export class OpenRouterAssistantService implements IAssistantModelService {
           history: req.history,
           currentEmotion: req.currentEmotion ?? 'neutral',
           viaVoice: req.viaVoice === true,
+          clientState: req.clientState,
         }),
         signal: req.signal,
       });
@@ -188,6 +215,7 @@ export class OpenRouterAssistantService implements IAssistantModelService {
           history: req.history,
           currentEmotion: req.currentEmotion ?? 'neutral',
           viaVoice: req.viaVoice === true,
+          clientState: req.clientState,
           stream: true,
         }),
         signal: req.signal,
@@ -469,6 +497,328 @@ export async function fetchElevenLabsUsage(): Promise<{
   const headers = await getOptionalHeaders();
   const res = await fetch('/api/voice/elevenlabs/usage', { headers });
   return res.json();
+}
+
+// --- Autonomous Intelligence & Background Task API Clients ---
+
+export interface IntelligenceStatusResponse {
+  ok: boolean;
+  snapshot: SelfAwarenessSnapshot;
+  insights: ProactiveInsight[];
+  improvements: SelfImprovementProposal[];
+  taskPersistenceNote: string;
+}
+
+export async function fetchIntelligenceStatus(
+  clientState: ClientSituationalState,
+): Promise<IntelligenceStatusResponse> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/intelligence/status', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ clientState }),
+  });
+  if (!res.ok) {
+    throw new AiApiError('Unable to load intelligence status.', 'API_ERROR', res.status);
+  }
+  return (await res.json()) as IntelligenceStatusResponse;
+}
+
+export async function fetchAutonomousTasks(): Promise<{
+  ok: boolean;
+  tasks: AutonomousTaskRecord[];
+  persistenceNote: string;
+}> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/tasks', { headers });
+  if (!res.ok) {
+    throw new AiApiError('Unable to load background tasks.', 'API_ERROR', res.status);
+  }
+  return res.json();
+}
+
+export async function createAutonomousTaskApi(input: {
+  title: string;
+  prompt: string;
+  kind: AutonomousTaskKind;
+  delaySeconds?: number;
+}): Promise<{ ok: boolean; task: AutonomousTaskRecord }> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/tasks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(input),
+  });
+  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new AiApiError(
+      typeof payload.error === 'string' ? payload.error : 'Unable to create task.',
+      'API_ERROR',
+      res.status,
+    );
+  }
+  return payload as { ok: boolean; task: AutonomousTaskRecord };
+}
+
+export async function approveAutonomousTaskApi(
+  taskId: string,
+): Promise<{ ok: boolean; task: AutonomousTaskRecord }> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/approve`, {
+    method: 'POST',
+    headers,
+  });
+  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new AiApiError(
+      typeof payload.error === 'string' ? payload.error : 'Unable to approve task.',
+      'API_ERROR',
+      res.status,
+    );
+  }
+  return payload as { ok: boolean; task: AutonomousTaskRecord };
+}
+
+export async function cancelAutonomousTaskApi(
+  taskId: string,
+): Promise<{ ok: boolean; task: AutonomousTaskRecord }> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: 'POST',
+    headers,
+  });
+  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new AiApiError(
+      typeof payload.error === 'string' ? payload.error : 'Unable to cancel task.',
+      'API_ERROR',
+      res.status,
+    );
+  }
+  return payload as { ok: boolean; task: AutonomousTaskRecord };
+}
+
+export async function deleteAutonomousTaskApi(taskId: string): Promise<void> {
+  const headers = await getOptionalHeaders();
+  await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'DELETE',
+    headers,
+  });
+}
+
+// --- Database Status, Neon Credentials, Sync & Backup API Clients ---
+
+export interface DatabaseStatusResponse {
+  ok: boolean;
+  local: {
+    engine: 'sqlite';
+    driver: 'node:sqlite';
+    dbPath: string;
+    persistent: boolean;
+    schemaVersion: number;
+    totalRecords: number;
+    pendingCount: number;
+    failedCount: number;
+    conflictCount: number;
+    syncedCount: number;
+    usersCount: number;
+    conversationsCount: number;
+    messagesCount: number;
+    memoriesCount: number;
+    projectsCount: number;
+    preferencesCount: number;
+    attachmentsCount: number;
+    lastSuccessfulSyncAt: string | null;
+    lastSyncError: string | null;
+  };
+  neon: {
+    configured: boolean;
+    connected: boolean;
+    host: string | null;
+    database: string | null;
+    latencyMs: number | null;
+    schemaVersion: number | null;
+    expectedSchemaVersion?: number;
+    migrationUpToDate?: boolean;
+    tablesPresent?: string[];
+    tablesMissing?: string[];
+    error: string | null;
+    checkedAtIso: string;
+    source?: 'vault' | 'env' | 'none';
+  };
+  neonMaskedUrl: string | null;
+  autoSyncEnabled: boolean;
+  migrationNote: string;
+}
+
+export async function fetchDatabaseStatus(): Promise<DatabaseStatusResponse> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/database/status', { headers });
+  if (!res.ok) {
+    throw new AiApiError('Unable to load database status.', 'API_ERROR', res.status);
+  }
+  return (await res.json()) as DatabaseStatusResponse;
+}
+
+export async function saveNeonCredentials(connectionUrl: string): Promise<{
+  ok: boolean;
+  neon: DatabaseStatusResponse['neon'];
+  neonMaskedUrl: string | null;
+}> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/database/neon', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ connectionUrl }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new AiApiError(
+      typeof payload.error === 'string' ? payload.error : 'Unable to save Neon credentials.',
+      'API_ERROR',
+      res.status,
+    );
+  }
+  return payload as {
+    ok: boolean;
+    neon: DatabaseStatusResponse['neon'];
+    neonMaskedUrl: string | null;
+  };
+}
+
+export async function testNeonConnection(connectionUrl?: string): Promise<{
+  ok: boolean;
+  neon: DatabaseStatusResponse['neon'];
+}> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/database/neon/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(connectionUrl ? { connectionUrl } : {}),
+  });
+  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new AiApiError(
+      typeof payload.error === 'string' ? payload.error : 'Neon connection test failed.',
+      'API_ERROR',
+      res.status,
+    );
+  }
+  return payload as { ok: boolean; neon: DatabaseStatusResponse['neon'] };
+}
+
+export async function runNeonMigrationsApi(): Promise<{
+  ok: boolean;
+  applied: boolean;
+  version: number;
+  tablesPresent: string[];
+  tablesMissing: string[];
+  neon: DatabaseStatusResponse['neon'];
+}> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/database/neon/migrate', {
+    method: 'POST',
+    headers,
+  });
+  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new AiApiError(
+      typeof payload.error === 'string' ? payload.error : 'Unable to run Neon migrations.',
+      'API_ERROR',
+      res.status,
+    );
+  }
+  return payload as {
+    ok: boolean;
+    applied: boolean;
+    version: number;
+    tablesPresent: string[];
+    tablesMissing: string[];
+    neon: DatabaseStatusResponse['neon'];
+  };
+}
+
+export async function removeNeonCredentials(): Promise<{ ok: boolean }> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/database/neon', { method: 'DELETE', headers });
+  if (!res.ok) {
+    throw new AiApiError('Unable to remove Neon credentials.', 'API_ERROR', res.status);
+  }
+  return res.json();
+}
+
+export async function triggerDatabaseSync(): Promise<{
+  ok: boolean;
+  result: {
+    ok: boolean;
+    pushed: number;
+    pulled: number;
+    conflicts: number;
+    failed: number;
+    skipped: number;
+    error: string | null;
+    syncedAtIso: string | null;
+  };
+}> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/database/sync', { method: 'POST', headers });
+  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new AiApiError(
+      typeof payload.error === 'string' ? payload.error : 'Sync failed.',
+      'API_ERROR',
+      res.status,
+    );
+  }
+  return payload as {
+    ok: boolean;
+    result: {
+      ok: boolean;
+      pushed: number;
+      pulled: number;
+      conflicts: number;
+      failed: number;
+      skipped: number;
+      error: string | null;
+      syncedAtIso: string | null;
+    };
+  };
+}
+
+export async function setDatabaseAutoSync(enabled: boolean): Promise<{ ok: boolean; autoSyncEnabled: boolean }> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/database/auto-sync', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!res.ok) {
+    throw new AiApiError('Unable to update auto-sync setting.', 'API_ERROR', res.status);
+  }
+  return res.json();
+}
+
+export async function restoreDatabaseBackup(bundle: unknown): Promise<{
+  ok: boolean;
+  imported: number;
+  skippedOlder: number;
+  total: number;
+}> {
+  const headers = await getOptionalHeaders();
+  const res = await fetch('/api/database/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ bundle }),
+  });
+  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new AiApiError(
+      typeof payload.error === 'string' ? payload.error : 'Unable to restore backup.',
+      'API_ERROR',
+      res.status,
+    );
+  }
+  return payload as { ok: boolean; imported: number; skippedOlder: number; total: number };
 }
 
 // Re-export authFetch so unused warning doesn't happen if needed later

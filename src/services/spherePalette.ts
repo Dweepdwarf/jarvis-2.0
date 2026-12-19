@@ -1,4 +1,15 @@
-import type { SphereCustomPalette } from '../types/jarvis.ts';
+import type {
+  SphereAppearanceConfig,
+  SphereCustomPalette,
+  SphereLayerConfig,
+  SphereLayerKey,
+} from '../types/jarvis.ts';
+import {
+  AUTONOMOUS_THEMES,
+  createDefaultLayerConfigs,
+  createDefaultSphereAppearance,
+  SPHERE_LAYER_META,
+} from './colorIntelligence.ts';
 
 export interface SpherePalettePreset {
   id: string;
@@ -8,18 +19,12 @@ export interface SpherePalettePreset {
 }
 
 export const SPHERE_PALETTE_PRESETS: SpherePalettePreset[] = [
-  {
-    id: 'obsidian-violet',
-    name: 'Obsidian Violet',
-    description: 'Signature deep purple and silver intelligence core',
-    palette: {
-      primary: '#7C3AED',
-      secondary: '#2E1065',
-      highlight: '#E9D5FF',
-      core: '#A78BFA',
-      orbit: '#C4B5FD',
-    },
-  },
+  ...AUTONOMOUS_THEMES.map((t) => ({
+    id: t.id,
+    name: t.name,
+    description: t.description,
+    palette: { ...t.palette },
+  })),
   {
     id: 'arc-platinum',
     name: 'Silver Hologram',
@@ -30,18 +35,6 @@ export const SPHERE_PALETTE_PRESETS: SpherePalettePreset[] = [
       highlight: '#F8FAFC',
       core: '#E2E8F0',
       orbit: '#CBD5E1',
-    },
-  },
-  {
-    id: 'deep-galaxy',
-    name: 'Futuristic Galaxy',
-    description: 'Deep indigo nebula blended with violet and starlight',
-    palette: {
-      primary: '#4F46E5',
-      secondary: '#1E1B4B',
-      highlight: '#DDD6FE',
-      core: '#818CF8',
-      orbit: '#A855F7',
     },
   },
   {
@@ -128,6 +121,99 @@ export function normalizeCustomPalette(
     highlight: isValidHexColor(palette?.highlight) ? palette!.highlight.trim() : fallback.highlight,
     core: isValidHexColor(palette?.core) ? palette!.core.trim() : fallback.core,
     orbit: isValidHexColor(palette?.orbit) ? palette!.orbit.trim() : fallback.orbit,
+  };
+}
+
+function clampNum(v: unknown, fallback: number, min: number, max: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.min(max, Math.max(min, v));
+}
+
+const VALID_MODES = new Set([
+  'automatic',
+  'single',
+  'dual',
+  'multi',
+  'gradient',
+  'custom',
+  'emotion',
+]);
+const VALID_HARMONIES = new Set([
+  'monochromatic',
+  'complementary',
+  'analogous',
+  'triadic',
+  'tetradic',
+  'split-complementary',
+  'custom',
+]);
+const VALID_GRADIENTS = new Set(['radial', 'linear', 'animated']);
+const VALID_PRIORITIES = new Set(['command', 'locked', 'saved', 'autonomous', 'default']);
+
+/**
+ * Safely hydrates persisted SphereAppearanceConfig from localStorage or backend,
+ * ensuring all 12 layers exist with valid hex colours and clamped scalars.
+ */
+export function normalizeSphereAppearance(
+  raw?: Partial<SphereAppearanceConfig> | null,
+  fallbackPalette: SphereCustomPalette = SPHERE_PALETTE_PRESETS[0].palette,
+): SphereAppearanceConfig {
+  const defaults = createDefaultSphereAppearance();
+  const baseLayers = createDefaultLayerConfigs(normalizeCustomPalette(fallbackPalette));
+  const mergedLayers = { ...baseLayers } as Record<SphereLayerKey, SphereLayerConfig>;
+
+  if (raw?.layers && typeof raw.layers === 'object') {
+    for (const meta of SPHERE_LAYER_META) {
+      const incoming = raw.layers[meta.key];
+      const base = baseLayers[meta.key];
+      if (!incoming || typeof incoming !== 'object') continue;
+      mergedLayers[meta.key] = {
+        color: isValidHexColor(incoming.color) ? incoming.color.trim() : base.color,
+        brightness: clampNum(incoming.brightness, base.brightness, 0.2, 2.0),
+        saturation: clampNum(incoming.saturation, base.saturation, 0, 1.8),
+        opacity: clampNum(incoming.opacity, base.opacity, 0, 1.2),
+        glowIntensity: clampNum(incoming.glowIntensity, base.glowIntensity, 0, 2.0),
+        density: clampNum(incoming.density, base.density, 0.15, 1.0),
+        speed: clampNum(incoming.speed, base.speed, 0.1, 2.5),
+        rotation: clampNum(incoming.rotation, base.rotation, 0, 2.5),
+        animationIntensity: clampNum(incoming.animationIntensity, base.animationIntensity, 0, 2.0),
+        transitionDuration: clampNum(incoming.transitionDuration, base.transitionDuration, 0.1, 3.0),
+      };
+    }
+  }
+
+  const stops = Array.isArray(raw?.gradientStops)
+    ? raw!.gradientStops.filter(isValidHexColor).slice(0, 5)
+    : [];
+
+  return {
+    mode: raw?.mode && VALID_MODES.has(raw.mode) ? raw.mode : defaults.mode,
+    locked: Boolean(raw?.locked),
+    priority: raw?.priority && VALID_PRIORITIES.has(raw.priority) ? raw.priority : defaults.priority,
+    activePaletteName:
+      typeof raw?.activePaletteName === 'string' && raw.activePaletteName.trim()
+        ? raw.activePaletteName.trim().slice(0, 60)
+        : defaults.activePaletteName,
+    harmony: raw?.harmony && VALID_HARMONIES.has(raw.harmony) ? raw.harmony : defaults.harmony,
+    gradientMode:
+      raw?.gradientMode && VALID_GRADIENTS.has(raw.gradientMode)
+        ? raw.gradientMode
+        : defaults.gradientMode,
+    gradientStops: stops.length >= 2 ? stops : defaults.gradientStops,
+    gradientSpeed: clampNum(raw?.gradientSpeed, defaults.gradientSpeed, 0.05, 2.5),
+    glowIntensity: clampNum(raw?.glowIntensity, defaults.glowIntensity, 0.2, 2.0),
+    particleDensity: clampNum(raw?.particleDensity, defaults.particleDensity, 0.25, 1.0),
+    orbitalSpeed: clampNum(raw?.orbitalSpeed, defaults.orbitalSpeed, 0.2, 2.4),
+    animationIntensity: clampNum(raw?.animationIntensity, defaults.animationIntensity, 0.15, 2.0),
+    transitionSpeed: clampNum(raw?.transitionSpeed, defaults.transitionSpeed, 0.25, 2.5),
+    performanceMode: Boolean(raw?.performanceMode),
+    layers: mergedLayers,
+    blendEmotion: raw?.blendEmotion ?? null,
+    blendAmount: clampNum(raw?.blendAmount, defaults.blendAmount, 0, 1),
+    lastReasoning:
+      typeof raw?.lastReasoning === 'string' && raw.lastReasoning.trim()
+        ? raw.lastReasoning.trim()
+        : defaults.lastReasoning,
   };
 }
 

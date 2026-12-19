@@ -10,9 +10,11 @@ import {
 } from 'lucide-react';
 import { microphoneService, type MicDeviceInfo } from '../services/microphoneService';
 import {
+  DEFAULT_SLEEP_COMMANDS,
   getEmotionalVoiceModulation,
   selectBestVoice,
   VOICE_LANGUAGE_CATALOG,
+  type MicPrivacyInfo,
 } from '../services/voiceEngine';
 import {
   browserTtsPreviewService,
@@ -35,7 +37,9 @@ interface VoiceSettingsSectionProps {
   settings: JarvisSettings;
   currentEmotion: EmotionKey;
   micActive: boolean;
+  micPrivacyInfo?: MicPrivacyInfo;
   onUpdateSettings: (patch: Partial<JarvisSettings>) => void;
+  onToggleMasterMic?: () => void;
   onDisableMic: () => void;
   onOpenEmotionSettings: () => void;
   onOpenIntegrations?: () => void;
@@ -100,7 +104,9 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
   settings,
   currentEmotion,
   micActive,
+  micPrivacyInfo,
   onUpdateSettings,
+  onToggleMasterMic,
   onDisableMic,
   onOpenEmotionSettings,
   onOpenIntegrations,
@@ -114,6 +120,7 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
   const [micTestLevel, setMicTestLevel] = useState(0);
   const [micTestMessage, setMicTestMessage] = useState<string | null>(null);
   const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [sleepDraft, setSleepDraft] = useState('');
 
   const refreshDevicesAndPermission = useCallback(async () => {
     const [perm, devices] = await Promise.all([
@@ -471,13 +478,29 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
         </div>
       </section>
 
-      {/* 2. Microphone & Privacy Control */}
+      {/* 2. Master Microphone Privacy & Permission Control */}
       <section className="rounded-2xl border border-white/[0.07] bg-[#0B0B0F] p-6 space-y-5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div>
-            <h2 className="text-[14px] font-medium text-[#F2F2F5]">Microphone</h2>
+            <h2 className="text-[14px] font-medium text-[#F2F2F5]">Microphone &amp; master privacy switch</h2>
             <p className="mt-1 text-[12px] text-[#8B8B96]">
-              Permission status:{' '}
+              Current state:{' '}
+              <span
+                className={
+                  micPrivacyInfo?.tone === 'emerald'
+                    ? 'text-emerald-300'
+                    : micPrivacyInfo?.tone === 'violet'
+                      ? 'text-[#C4B5FD]'
+                      : micPrivacyInfo?.tone === 'danger'
+                        ? 'text-red-300'
+                        : micPrivacyInfo?.tone === 'amber'
+                          ? 'text-amber-300'
+                          : 'text-[#C4C4CE]'
+                }
+              >
+                {micPrivacyInfo?.label ?? (micActive ? 'Conversation active' : 'Microphone disabled')}
+              </span>
+              {' · '}Permission:{' '}
               <span
                 className={
                   micPermission === 'granted'
@@ -489,7 +512,6 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
               >
                 {PERMISSION_LABELS[micPermission]}
               </span>
-              {micActive ? ' · Active now' : ' · Off'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -503,8 +525,9 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
             </button>
             <button
               type="button"
+              disabled={!settings.masterMicEnabled}
               onClick={() => void handleToggleMicTest()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#14141B] px-3 py-1.5 text-[12px] font-medium text-[#F2F2F5] hover:border-white/[0.24]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#14141B] px-3 py-1.5 text-[12px] font-medium text-[#F2F2F5] hover:border-white/[0.24] disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <Mic className="h-3.5 w-3.5" />
               {testingMic ? 'Stop mic test' : 'Test microphone'}
@@ -516,11 +539,34 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-950/30 px-3 py-1.5 text-[12px] font-medium text-red-200 hover:bg-red-950/50"
               >
                 <MicOff className="h-3.5 w-3.5" />
-                Disable mic now
+                Stop listening now
               </button>
             )}
           </div>
         </div>
+
+        <div className="border-t border-white/[0.06]">
+          <ToggleRow
+            title="Master microphone privacy switch"
+            description="When OFF, ALL microphone listening is blocked immediately—including wake-word standby and conversation mode. This switch overrides every voice setting."
+            checked={settings.masterMicEnabled}
+            onToggle={() => {
+              if (onToggleMasterMic) {
+                onToggleMasterMic();
+              } else {
+                const next = !settings.masterMicEnabled;
+                if (!next) handleEmergencyMicOff();
+                onUpdateSettings({ masterMicEnabled: next });
+              }
+            }}
+          />
+        </div>
+
+        {micPermission === 'denied' && (
+          <div className="rounded-xl border border-red-500/30 bg-red-950/20 px-4 py-3 text-[12px] leading-relaxed text-red-200">
+            Microphone access is currently blocked. Wake-word detection cannot listen while permission is denied. Enable access in your browser site settings and in Windows Settings → Privacy &amp; security → Microphone.
+          </div>
+        )}
 
         <label className="block max-w-md">
           <span className="text-[12px] text-[#A1A1AA]">Input device</span>
@@ -561,17 +607,17 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
         <div className="flex items-start gap-2.5 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-2.5 text-[11px] leading-relaxed text-[#8B8B96]">
           <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#A78BFA]" />
           <span>
-            JARVIS never records secretly or stores raw audio files. The microphone opens only when you explicitly start voice mode or run a test, and closes immediately when disabled.
+            JARVIS never secretly activates your microphone, never uploads standby wake-word audio to OpenRouter, and never stores raw microphone recordings.
           </span>
         </div>
       </section>
 
-      {/* 3. Listening Modes & Wake Word */}
+      {/* 3. Wake-Word Standby, Sleep Commands & Desktop Compatibility */}
       <section className="rounded-2xl border border-white/[0.07] bg-[#0B0B0F] p-6 space-y-5">
         <div>
-          <h2 className="text-[14px] font-medium text-[#F2F2F5]">Listening &amp; wake word</h2>
+          <h2 className="text-[14px] font-medium text-[#F2F2F5]">Wake-word standby &amp; conversation mode</h2>
           <p className="mt-1 text-[12px] text-[#8B8B96]">
-            Choose how JARVIS activates. Browsers can only listen while this tab is open; true always-on background wake word on Windows requires the future desktop companion.
+            Wake-word standby runs independently from the conversation microphone. Turning the conversation mic OFF returns to standby instead of disabling wake-word detection.
           </p>
         </div>
 
@@ -598,8 +644,8 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
 
         <div className="divide-y divide-white/[0.06] border-t border-white/[0.06]">
           <ToggleRow
-            title='Wake word "Jarvis" (in-browser active mode)'
-            description='Detects "Jarvis" / "Hey Jarvis" / "जार्विस" while Wake Word mode is turned on and responds briefly with "Yes?".'
+            title='Wake-word standby ("Jarvis")'
+            description='Listens locally in this open tab for "Jarvis" → responds "Yes?" → activates the conversation mic automatically. Does not send standby audio to OpenRouter.'
             checked={settings.wakeWordEnabled}
             onToggle={() => onUpdateSettings({ wakeWordEnabled: !settings.wakeWordEnabled })}
           />
@@ -611,10 +657,91 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
           />
         </div>
 
+        {/* Configurable Sleep Commands */}
+        <div className="space-y-3 border-t border-white/[0.06] pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-[13px] font-medium text-[#F2F2F5]">Sleep commands</div>
+              <p className="mt-0.5 text-[11px] text-[#8B8B96]">
+                Matched locally (without calling OpenRouter) to end active conversation and return to wake-word standby.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSettings({ sleepCommands: [...DEFAULT_SLEEP_COMMANDS.slice(0, 5)] })
+              }
+              className="text-[11px] text-[#A1A1AA] hover:text-[#F2F2F5]"
+            >
+              Reset defaults
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {(settings.sleepCommands ?? DEFAULT_SLEEP_COMMANDS.slice(0, 5)).map((phrase) => (
+              <span
+                key={phrase}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#14141B] px-2.5 py-1 text-[11px] text-[#E4E4EA]"
+              >
+                <span>&ldquo;{phrase}&rdquo;</span>
+                <button
+                  type="button"
+                  aria-label={`Remove sleep command ${phrase}`}
+                  onClick={() =>
+                    onUpdateSettings({
+                      sleepCommands: (settings.sleepCommands ?? []).filter((p) => p !== phrase),
+                    })
+                  }
+                  className="text-[#6E6E7A] hover:text-red-300"
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+
+          <div className="flex gap-2 max-w-sm">
+            <input
+              type="text"
+              value={sleepDraft}
+              onChange={(e) => setSleepDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  const clean = sleepDraft.trim().toLowerCase();
+                  if (!clean) return;
+                  const existing = settings.sleepCommands ?? [];
+                  if (!existing.includes(clean)) {
+                    onUpdateSettings({ sleepCommands: [...existing, clean] });
+                  }
+                  setSleepDraft('');
+                }
+              }}
+              placeholder="Add custom phrase (e.g. rest now)"
+              className="flex-1 rounded-lg border border-white/[0.1] bg-[#14141B] px-3 py-1.5 text-[12px] text-[#F2F2F5] placeholder:text-[#5C5C66] outline-none focus:border-[#7C3AED]/60"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                const clean = sleepDraft.trim().toLowerCase();
+                if (!clean) return;
+                const existing = settings.sleepCommands ?? [];
+                if (!existing.includes(clean)) {
+                  onUpdateSettings({ sleepCommands: [...existing, clean] });
+                }
+                setSleepDraft('');
+              }}
+              className="rounded-lg border border-white/[0.12] bg-[#14141B] px-3 py-1.5 text-[12px] text-[#F2F2F5] hover:border-white/[0.24]"
+            >
+              Add
+            </button>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 border-t border-white/[0.06] pt-4">
           <label className="block">
             <div className="flex items-center justify-between text-[12px]">
-              <span className="text-[#A1A1AA]">Inactivity timeout</span>
+              <span className="text-[#A1A1AA]">Inactivity timeout (returns to standby)</span>
               <span className="font-mono text-[#F2F2F5] tabular-nums">
                 {settings.inactivityTimeoutSec}s
               </span>
@@ -651,6 +778,19 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
               className="mt-2 w-full"
             />
           </label>
+        </div>
+
+        {/* Honest Browser Prototype vs Native Windows Desktop Companion */}
+        <div className="rounded-xl border border-white/[0.06] bg-[#07070B] p-4 space-y-2 text-[11.5px] leading-relaxed text-[#8B8B96]">
+          <div className="text-[12px] font-medium text-[#E4E4EA]">
+            Browser prototype vs. Windows desktop companion
+          </div>
+          <p>
+            <strong className="text-[#C4C4CE]">Works now (browser prototype):</strong> Saying &ldquo;Jarvis&rdquo; → &ldquo;Yes?&rdquo;, auto-activating conversation mode, follow-up replies via OpenRouter, local sleep commands, inactivity timeout, and the master microphone privacy switch while this browser tab is open with microphone permission granted.
+          </p>
+          <p>
+            <strong className="text-[#C4C4CE]">Requires future native Windows companion (not yet implemented):</strong> Always-on wake-word detection when the browser is closed or minimised, Windows system tray operation, waking from minimised state, launch on Windows startup, and fully offline on-device wake-word engines (browser Web Speech API itself relies on the browser vendor&apos;s speech engine).
+          </p>
         </div>
       </section>
 

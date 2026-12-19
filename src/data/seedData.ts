@@ -7,12 +7,14 @@ import type {
   MemoryItem,
 } from '../types/jarvis';
 import { SPHERE_PALETTE_PRESETS } from '../services/spherePalette';
+import { createDefaultSphereAppearance } from '../services/colorIntelligence';
 
 export const DEFAULT_SETTINGS: JarvisSettings = {
   // Interface Appearance
   accentColor: '#7C3AED',
   interfaceDensity: 'comfortable',
   autoFadeHomeReply: true,
+  sidebarCollapsed: false,
   // Live Date & Time
   showClockOnHome: true,
   clockFormat: '12h',
@@ -25,8 +27,9 @@ export const DEFAULT_SETTINGS: JarvisSettings = {
   sphereBrightness: 1.05,
   sphereOpacity: 1.0,
   sphereEnergyPulse: 1.0,
-  sphereColorMode: 'emotion',
+  sphereColorMode: 'automatic',
   sphereCustomPalette: { ...SPHERE_PALETTE_PRESETS[0].palette },
+  sphereAppearance: createDefaultSphereAppearance(),
   savedPalettes: [],
   particleQuality: 'high',
   reducedMotion: false,
@@ -41,8 +44,10 @@ export const DEFAULT_SETTINGS: JarvisSettings = {
   handTrackingEnabled: false,
   gestureSensitivity: 1.0,
   motionStabilization: 0.72,
-  listeningMode: 'conversation',
+  listeningMode: 'wake-word',
+  masterMicEnabled: true,
   wakeWordEnabled: true,
+  sleepCommands: ['goodbye jarvis', 'go to sleep', 'bye jarvis', 'sleep jarvis', 'standby'],
   chimeEnabled: true,
   speechPace: 1.0,
   voiceVolume: 0.9,
@@ -200,14 +205,14 @@ export const INITIAL_AGENTS: AgentProfile[] = [
     id: 'agent-memory',
     name: 'Memory Agent',
     iconKey: 'database',
-    description: 'Curates short-term context, long-term personal facts, project continuity, and emotional context in Cloud SQL.',
+    description: 'Curates short-term context, long-term personal facts, project continuity, and emotional context in local SQLite with optional Neon PostgreSQL cloud sync.',
     status: 'Local Ready',
     plannedCapability: 'Automatic retrieval, version history, conflict detection, and privacy filtering.',
-    tools: ['Cloud SQL PostgreSQL', 'Project Continuity', 'Secret Blocker'],
+    tools: ['Local SQLite', 'Neon PostgreSQL Sync', 'Secret Blocker'],
     currentTask: 'Monitoring memory continuity',
     samplePrompt: 'What do you currently remember about my preferences and active projects?',
     history: [
-      { id: 'ma-1', summary: 'Connected to PostgreSQL memory repository with secret filtering.', timestamp: 'Active' },
+      { id: 'ma-1', summary: 'Connected to local SQLite memory store with Neon PostgreSQL sync support.', timestamp: 'Active' },
     ],
   },
   {
@@ -265,7 +270,7 @@ export const INITIAL_ACTIVITY: ActivityEvent[] = [
     id: 'act-1',
     kind: 'state',
     title: 'Atomic sphere initialized',
-    detail: 'Interactive 3D particle sphere ready with emotion-driven and custom palette modes.',
+    detail: '12-layer autonomous particle sphere ready with Obsidian Violet identity.',
     timestamp: 'Just now',
     emotion: 'neutral',
   },
@@ -273,7 +278,7 @@ export const INITIAL_ACTIVITY: ActivityEvent[] = [
     id: 'act-2',
     kind: 'settings',
     title: 'Command centre ready',
-    detail: 'OpenRouter gateway, Cloud SQL memory architecture, and local productivity tools loaded.',
+    detail: 'OpenRouter gateway, local SQLite + Neon PostgreSQL memory architecture, and local productivity tools loaded.',
     timestamp: 'Just now',
   },
 ];

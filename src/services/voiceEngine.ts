@@ -1,8 +1,11 @@
 import type {
   EmotionalVoiceModulation,
   EmotionKey,
+  MicPermissionState,
+  MicPrivacyState,
   SphereState,
   VoiceLanguage,
+  VoiceSessionStatus,
 } from '../types/jarvis';
 
 export interface WakeWordMatch {
@@ -367,6 +370,170 @@ export function detectWakeWord(transcript: string, wakeWord = 'jarvis'): WakeWor
   return { detected: false, keyword: normalizedWake, trailingCommand: '' };
 }
 
+export const DEFAULT_SLEEP_COMMANDS = [
+  'goodbye jarvis',
+  'go to sleep',
+  'bye jarvis',
+  'sleep jarvis',
+  'standby',
+  'stop listening',
+];
+
+export interface SleepCommandMatch {
+  matched: boolean;
+  phrase: string;
+}
+
+/**
+ * Detects explicit sleep/standby commands so JARVIS returns to wake-word standby
+ * locally without sending "Goodbye Jarvis", "Sleep Jarvis", or "Go to sleep" to OpenRouter.
+ */
+export function detectSleepCommand(
+  transcript: string,
+  customPhrases?: string[],
+): SleepCommandMatch {
+  const clean = transcript
+    .toLowerCase()
+    .replace(/[.!?,;:"'()[\]{}।]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!clean) {
+    return { matched: false, phrase: '' };
+  }
+
+  const normalizedPhrases = Array.from(
+    new Set(
+      [...DEFAULT_SLEEP_COMMANDS, ...(customPhrases ?? [])]
+        .map((p) =>
+          p
+            .toLowerCase()
+            .replace(/[.!?,;:"'()[\]{}।]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim(),
+        )
+        .filter(Boolean),
+    ),
+  );
+
+  // Check explicit configured/default multi-word phrases with word boundaries
+  for (const phrase of normalizedPhrases) {
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|\\b)${escaped}(?:\\b|$)`, 'i');
+    // Guard short single-word phrases like "standby" so longer analytical sentences don't false-trigger
+    if (!phrase.includes(' ') && clean.split(' ').length > 5) {
+      continue;
+    }
+    if (re.test(clean)) {
+      return { matched: true, phrase };
+    }
+  }
+
+  // Handle concise standalone greetings/sleep words (avoids matching "explain sleep cycles")
+  if (
+    /^(?:goodbye|bye|good night|sleep|sleep now|sleep mode|jarvis sleep|return to standby|back to standby|so jao|chup ho jao)(?:\s+(?:jarvis|now|please|for now))?$/i.test(
+      clean,
+    )
+  ) {
+    return { matched: true, phrase: clean };
+  }
+
+  return { matched: false, phrase: '' };
+}
+
+/**
+ * Enforces the separation rule: turning the conversation mic OFF returns to
+ * wake-word standby if both the master privacy switch and wake-word standby are ON.
+ */
+export function computeNextStateOnConversationEnd(params: {
+  masterMicEnabled: boolean;
+  wakeWordEnabled: boolean;
+}): 'wake-standby' | 'disabled' {
+  if (params.masterMicEnabled && params.wakeWordEnabled) {
+    return 'wake-standby';
+  }
+  return 'disabled';
+}
+
+export interface MicPrivacyInfo {
+  state: MicPrivacyState;
+  label: string;
+  detail: string;
+  tone: 'emerald' | 'violet' | 'muted' | 'danger' | 'amber';
+}
+
+/**
+ * Resolves the single explicit visible microphone state required by privacy rules.
+ */
+export function resolveMicPrivacyState(params: {
+  masterMicEnabled: boolean;
+  wakeStandbyActive: boolean;
+  conversationActive: boolean;
+  micPermission: MicPermissionState;
+  sttSupported?: boolean;
+  voiceStatus?: VoiceSessionStatus;
+}): MicPrivacyInfo {
+  if (!params.masterMicEnabled) {
+    return {
+      state: 'disabled',
+      label: 'Microphone disabled',
+      detail: 'Master microphone privacy switch is OFF. All listening—including wake-word standby—is blocked.',
+      tone: 'muted',
+    };
+  }
+
+  if (params.micPermission === 'denied') {
+    return {
+      state: 'permission-denied',
+      label: 'Microphone permission denied',
+      detail:
+        'Wake-word detection cannot listen while microphone access is blocked. Allow microphone permission in your browser site settings and Windows Settings → Privacy & security → Microphone.',
+      tone: 'danger',
+    };
+  }
+
+  if (params.micPermission === 'unsupported' || params.sttSupported === false) {
+    return {
+      state: 'unavailable',
+      label: 'Microphone unavailable',
+      detail:
+        'No usable microphone or speech recognition engine was detected in this browser. Connect a microphone or use Chrome/Edge.',
+      tone: 'amber',
+    };
+  }
+
+  if (
+    params.conversationActive ||
+    params.voiceStatus === 'listening' ||
+    params.voiceStatus === 'thinking' ||
+    params.voiceStatus === 'speaking' ||
+    params.voiceStatus === 'interrupted'
+  ) {
+    return {
+      state: 'conversation-active',
+      label: 'Conversation active',
+      detail: 'Full voice interaction is open. Say "Goodbye Jarvis" or "Go to sleep" to return to standby.',
+      tone: 'emerald',
+    };
+  }
+
+  if (params.wakeStandbyActive || params.voiceStatus === 'standby-wake') {
+    return {
+      state: 'wake-standby',
+      label: 'Wake-word standby',
+      detail: 'Listening locally in this open tab only for "Jarvis". Standby audio is never sent to OpenRouter or saved.',
+      tone: 'violet',
+    };
+  }
+
+  return {
+    state: 'disabled',
+    label: 'Microphone disabled',
+    detail: 'Listening is currently off. Enable Wake-Word Standby or click the conversation mic to begin.',
+    tone: 'muted',
+  };
+}
+
 const HINGLISH_TOKENS = new Set([
   'kya', 'hai', 'hain', 'kaise', 'kaisa', 'kaisi', 'mujhe', 'mera', 'meri', 'mere',
   'aap', 'tum', 'nahi', 'nahin', 'haan', 'accha', 'achha', 'theek', 'thik', 'samjhao',
@@ -722,7 +889,8 @@ export function classifyVoiceError(error: unknown): {
   if (rawName === 'NotAllowedError' || lower.includes('permission denied')) {
     return {
       code: 'MIC_PERMISSION_DENIED',
-      message: 'Microphone permission was denied. Enable microphone access in your browser site settings to speak with JARVIS.',
+      message:
+        'Microphone permission was denied. Enable microphone access in your browser site settings and Windows Settings → Privacy & security → Microphone to use voice or wake-word standby.',
       recoverable: false,
     };
   }

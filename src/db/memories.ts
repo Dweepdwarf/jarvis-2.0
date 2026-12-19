@@ -1,7 +1,19 @@
 import crypto from 'node:crypto';
 import { and, desc, eq } from 'drizzle-orm';
-import { db, isDatabaseConfigured } from './index.ts';
+import {
+  ensureNeonSchemaReady,
+  getNeonDb,
+  isNeonDatabaseConfigured,
+} from './index.ts';
 import { memories, users, type MemoryRow, type UserRow } from './schema.ts';
+import {
+  listLocalRecords,
+  localUpdateUserMemorySetting,
+  localUpsertUser,
+  softDeleteLocalRecord,
+  upsertLocalRecord,
+  getLocalRecord,
+} from './sqliteStore.ts';
 import {
   buildKeywordsString,
   formatRelativeDate,
@@ -9,12 +21,35 @@ import {
 } from '../services/memoryHelpers.ts';
 import type { MemoryCategory, MemoryItem } from '../types/jarvis.ts';
 
-// In-memory fallback store used when SQL_HOST/SQL_DB_NAME are not configured.
-// Data is ephemeral and cleared when the container sleeps or restarts.
-let mockNextUserId = 1;
-const mockUsersByUid = new Map<string, UserRow>();
-const mockUsersById = new Map<number, UserRow>();
-const mockMemoriesById = new Map<string, MemoryRow>();
+function scopeForUser(userId: number): string {
+  return `uid_${userId}`;
+}
+
+function recordToMemoryRow(
+  userId: number,
+  recordId: string,
+  payload: Record<string, unknown>,
+  updatedAtMs: number,
+): MemoryRow {
+  const createdMs = typeof payload.createdAtMs === 'number' ? payload.createdAtMs : updatedAtMs;
+  return {
+    id: recordId,
+    userId,
+    category: String(payload.category ?? 'personal'),
+    title: String(payload.title ?? ''),
+    content: String(payload.content ?? ''),
+    sourceLabel: String(payload.sourceLabel ?? 'Local SQLite'),
+    isSensitive: Boolean(payload.isSensitive),
+    keywords: String(payload.keywords ?? ''),
+    projectGoal: typeof payload.projectGoal === 'string' ? payload.projectGoal : null,
+    projectDecisions: typeof payload.projectDecisions === 'string' ? payload.projectDecisions : null,
+    projectProgress: typeof payload.projectProgress === 'string' ? payload.projectProgress : null,
+    projectNextSteps: typeof payload.projectNextSteps === 'string' ? payload.projectNextSteps : null,
+    confidence: typeof payload.confidence === 'number' ? payload.confidence : 1.0,
+    createdAt: new Date(createdMs),
+    updatedAt: new Date(updatedAtMs),
+  };
+}
 
 export function serializeMemoryRow(row: MemoryRow): MemoryItem & { updatedAtMs: number; keywords: string } {
   return {
@@ -37,32 +72,17 @@ export function serializeMemoryRow(row: MemoryRow): MemoryItem & { updatedAtMs: 
 }
 
 export async function getOrCreateUser(uid: string, email: string): Promise<UserRow> {
-  if (!isDatabaseConfigured) {
-    const now = new Date();
-    const existing = mockUsersByUid.get(uid);
-    if (existing) {
-      const updated: UserRow = { ...existing, email: email || existing.email, updatedAt: now };
-      mockUsersByUid.set(uid, updated);
-      mockUsersById.set(updated.id, updated);
-      return updated;
-    }
-    const created: UserRow = {
-      id: mockNextUserId++,
-      uid,
-      email: email || '',
-      autoMemoryExtraction: true,
-      emotionalMemoryEnabled: true,
-      retentionDaysShortTerm: 30,
-      createdAt: now,
-      updatedAt: now,
-    };
-    mockUsersByUid.set(uid, created);
-    mockUsersById.set(created.id, created);
-    return created;
+  // Always keep local SQLite owner record up-to-date for offline resilience
+  const localUser = localUpsertUser(uid, email);
+
+  if (!isNeonDatabaseConfigured()) {
+    return localUser;
   }
 
   try {
-    const result = await db
+    const ready = await ensureNeonSchemaReady();
+    if (!ready) return localUser;
+    const result = await getNeonDb()
       .insert(users)
       .values({ uid, email: email || '' })
       .onConflictDoUpdate({
@@ -70,10 +90,10 @@ export async function getOrCreateUser(uid: string, email: string): Promise<UserR
         set: { email: email || '', updatedAt: new Date() },
       })
       .returning();
-    return result[0];
+    return result[0] ?? localUser;
   } catch (error) {
-    console.error('Database user upsert failed:', error);
-    throw new Error('Unable to access your account storage right now.', { cause: error });
+    console.warn('Neon user upsert unavailable — continuing with local SQLite:', error instanceof Error ? error.message : 'offline');
+    return localUser;
   }
 }
 
@@ -81,32 +101,32 @@ export async function updateUserMemorySettings(
   userId: number,
   autoMemoryExtraction: boolean,
 ): Promise<UserRow> {
-  if (!isDatabaseConfigured) {
-    const existing = mockUsersById.get(userId);
-    if (!existing) {
+  const localUpdated = localUpdateUserMemorySetting(userId, autoMemoryExtraction);
+  if (!isNeonDatabaseConfigured()) {
+    if (!localUpdated) {
       throw new Error('User record not found.');
     }
-    const updated: UserRow = {
-      ...existing,
-      autoMemoryExtraction,
-      updatedAt: new Date(),
-    };
-    mockUsersById.set(userId, updated);
-    mockUsersByUid.set(updated.uid, updated);
-    return updated;
+    return localUpdated;
   }
 
   try {
-    const [updated] = await db
+    const ready = await ensureNeonSchemaReady();
+    if (!ready) {
+      if (localUpdated) return localUpdated;
+      throw new Error('User record not found.');
+    }
+    const [updated] = await getNeonDb()
       .update(users)
       .set({ autoMemoryExtraction, updatedAt: new Date() })
       .where(eq(users.id, userId))
       .returning();
     if (!updated) {
+      if (localUpdated) return localUpdated;
       throw new Error('User record not found.');
     }
     return updated;
   } catch (error) {
+    if (localUpdated) return localUpdated;
     console.error('Failed to update user memory settings:', error);
     throw new Error('Unable to save memory preference right now.', { cause: error });
   }
@@ -116,29 +136,49 @@ export async function listMemoriesForUser(
   userId: number,
   options?: { category?: MemoryCategory; query?: string },
 ) {
-  let rows: MemoryRow[];
+  const localRows = listLocalRecords({
+    scopeKey: scopeForUser(userId),
+    recordType: 'memory',
+    includeDeleted: false,
+  })
+    .map((rec) => recordToMemoryRow(userId, rec.recordId, rec.payload, rec.updatedAtMs))
+    .filter((row) => !options?.category || row.category === options.category);
 
-  if (!isDatabaseConfigured) {
-    rows = Array.from(mockMemoriesById.values())
-      .filter((row) => row.userId === userId && (!options?.category || row.category === options.category))
-      .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
-  } else {
+  let rows: MemoryRow[] = localRows;
+
+  if (isNeonDatabaseConfigured()) {
     try {
-      const conditions = [eq(memories.userId, userId)];
-      if (options?.category) {
-        conditions.push(eq(memories.category, options.category));
-      }
+      const ready = await ensureNeonSchemaReady();
+      if (ready) {
+        const conditions = [eq(memories.userId, userId)];
+        if (options?.category) {
+          conditions.push(eq(memories.category, options.category));
+        }
 
-      rows = await db
-        .select()
-        .from(memories)
-        .where(and(...conditions))
-        .orderBy(desc(memories.updatedAt));
+        const remoteRows = await getNeonDb()
+          .select()
+          .from(memories)
+          .where(and(...conditions))
+          .orderBy(desc(memories.updatedAt));
+
+        // Merge local + remote by ID keeping the newest updatedAt so offline records never vanish
+        const merged = new Map<string, MemoryRow>();
+        for (const r of remoteRows) merged.set(r.id, r);
+        for (const l of localRows) {
+          const existing = merged.get(l.id);
+          if (!existing || l.updatedAt.getTime() >= existing.updatedAt.getTime()) {
+            merged.set(l.id, l);
+          }
+        }
+        rows = Array.from(merged.values());
+      }
     } catch (error) {
-      console.error('Failed to list memories:', error);
-      throw new Error('Unable to load memories from the database.', { cause: error });
+      console.warn('Neon unavailable while listing memories — using local SQLite:', error instanceof Error ? error.message : 'offline');
+      rows = localRows;
     }
   }
+
+  rows.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
 
   const q = (options?.query ?? '').trim().toLowerCase();
   const filtered = q
@@ -174,30 +214,47 @@ export async function createMemoryForUser(userId: number, input: MemoryWriteInpu
     input.projectNextSteps,
   ]);
 
-  if (!isDatabaseConfigured) {
-    const row: MemoryRow = {
-      id,
-      userId,
-      category: input.category,
-      title: input.title,
-      content: input.content,
-      sourceLabel: input.sourceLabel,
-      isSensitive: input.isSensitive,
-      keywords,
-      projectGoal: input.projectGoal ?? null,
-      projectDecisions: input.projectDecisions ?? null,
-      projectProgress: input.projectProgress ?? null,
-      projectNextSteps: input.projectNextSteps ?? null,
-      confidence: input.confidence ?? 1.0,
-      createdAt: now,
-      updatedAt: now,
-    };
-    mockMemoriesById.set(id, row);
-    return serializeMemoryRow(row);
+  const localPayload: Record<string, unknown> = {
+    category: input.category,
+    title: input.title,
+    content: input.content,
+    sourceLabel: input.sourceLabel,
+    isSensitive: input.isSensitive,
+    keywords,
+    projectGoal: input.projectGoal ?? null,
+    projectDecisions: input.projectDecisions ?? null,
+    projectProgress: input.projectProgress ?? null,
+    projectNextSteps: input.projectNextSteps ?? null,
+    confidence: input.confidence ?? 1.0,
+    createdAtMs: now.getTime(),
+  };
+
+  // Write local-first to persistent SQLite immediately so data survives offline/restarts
+  const savedLocal = upsertLocalRecord({
+    scopeKey: scopeForUser(userId),
+    recordType: 'memory',
+    recordId: id,
+    payload: localPayload,
+    title: input.title,
+    keywords,
+    updatedAtMs: now.getTime(),
+    syncStatus: 'pending',
+  });
+
+  if (!isNeonDatabaseConfigured()) {
+    return serializeMemoryRow(
+      recordToMemoryRow(userId, id, savedLocal.payload, savedLocal.updatedAtMs),
+    );
   }
 
   try {
-    const [row] = await db
+    const ready = await ensureNeonSchemaReady();
+    if (!ready) {
+      return serializeMemoryRow(
+        recordToMemoryRow(userId, id, savedLocal.payload, savedLocal.updatedAtMs),
+      );
+    }
+    const [row] = await getNeonDb()
       .insert(memories)
       .values({
         id,
@@ -218,10 +275,24 @@ export async function createMemoryForUser(userId: number, input: MemoryWriteInpu
       })
       .returning();
 
+    upsertLocalRecord({
+      scopeKey: scopeForUser(userId),
+      recordType: 'memory',
+      recordId: id,
+      payload: localPayload,
+      title: input.title,
+      keywords,
+      version: savedLocal.version,
+      updatedAtMs: now.getTime(),
+      syncStatus: 'synced',
+    });
+
     return serializeMemoryRow(row);
   } catch (error) {
-    console.error('Failed to create memory:', error);
-    throw new Error('Unable to save memory to the database.', { cause: error });
+    console.warn('Neon insert failed — record preserved locally in SQLite as pending:', error instanceof Error ? error.message : 'offline');
+    return serializeMemoryRow(
+      recordToMemoryRow(userId, id, savedLocal.payload, savedLocal.updatedAtMs),
+    );
   }
 }
 
@@ -230,6 +301,7 @@ export async function updateMemoryForUser(
   memoryId: string,
   input: MemoryWriteInput,
 ) {
+  const now = new Date();
   const keywords = buildKeywordsString([
     input.title,
     input.content,
@@ -239,32 +311,59 @@ export async function updateMemoryForUser(
     input.projectNextSteps,
   ]);
 
-  if (!isDatabaseConfigured) {
-    const existing = mockMemoriesById.get(memoryId);
-    if (!existing || existing.userId !== userId) {
+  const existingLocal = getLocalRecord(scopeForUser(userId), 'memory', memoryId);
+  const localPayload: Record<string, unknown> = {
+    category: input.category,
+    title: input.title,
+    content: input.content,
+    sourceLabel: input.sourceLabel,
+    isSensitive: input.isSensitive,
+    keywords,
+    projectGoal: input.projectGoal ?? null,
+    projectDecisions: input.projectDecisions ?? null,
+    projectProgress: input.projectProgress ?? null,
+    projectNextSteps: input.projectNextSteps ?? null,
+    confidence: input.confidence ?? 1.0,
+    createdAtMs:
+      typeof existingLocal?.payload.createdAtMs === 'number'
+        ? existingLocal.payload.createdAtMs
+        : now.getTime(),
+  };
+
+  if (!isNeonDatabaseConfigured()) {
+    if (!existingLocal || existingLocal.deleted) {
       return null;
     }
-    const updated: MemoryRow = {
-      ...existing,
-      category: input.category,
+    const saved = upsertLocalRecord({
+      scopeKey: scopeForUser(userId),
+      recordType: 'memory',
+      recordId: memoryId,
+      payload: localPayload,
       title: input.title,
-      content: input.content,
-      sourceLabel: input.sourceLabel,
-      isSensitive: input.isSensitive,
       keywords,
-      projectGoal: input.projectGoal ?? null,
-      projectDecisions: input.projectDecisions ?? null,
-      projectProgress: input.projectProgress ?? null,
-      projectNextSteps: input.projectNextSteps ?? null,
-      confidence: input.confidence ?? 1.0,
-      updatedAt: new Date(),
-    };
-    mockMemoriesById.set(memoryId, updated);
-    return serializeMemoryRow(updated);
+      updatedAtMs: now.getTime(),
+      syncStatus: 'pending',
+    });
+    return serializeMemoryRow(recordToMemoryRow(userId, memoryId, saved.payload, saved.updatedAtMs));
   }
 
   try {
-    const [row] = await db
+    const ready = await ensureNeonSchemaReady();
+    if (!ready) {
+      if (!existingLocal || existingLocal.deleted) return null;
+      const saved = upsertLocalRecord({
+        scopeKey: scopeForUser(userId),
+        recordType: 'memory',
+        recordId: memoryId,
+        payload: localPayload,
+        title: input.title,
+        keywords,
+        updatedAtMs: now.getTime(),
+        syncStatus: 'pending',
+      });
+      return serializeMemoryRow(recordToMemoryRow(userId, memoryId, saved.payload, saved.updatedAtMs));
+    }
+    const [row] = await getNeonDb()
       .update(memories)
       .set({
         category: input.category,
@@ -278,59 +377,87 @@ export async function updateMemoryForUser(
         projectProgress: input.projectProgress ?? null,
         projectNextSteps: input.projectNextSteps ?? null,
         confidence: input.confidence ?? 1.0,
-        updatedAt: new Date(),
+        updatedAt: now,
       })
       .where(and(eq(memories.id, memoryId), eq(memories.userId, userId)))
       .returning();
 
+    if (row) {
+      upsertLocalRecord({
+        scopeKey: scopeForUser(userId),
+        recordType: 'memory',
+        recordId: memoryId,
+        payload: localPayload,
+        title: input.title,
+        keywords,
+        updatedAtMs: now.getTime(),
+        syncStatus: 'synced',
+      });
+    }
+
     return row ? serializeMemoryRow(row) : null;
   } catch (error) {
-    console.error('Failed to update memory:', error);
-    throw new Error('Unable to update memory in the database.', { cause: error });
+    console.warn('Neon update failed — updating local SQLite as pending:', error instanceof Error ? error.message : 'offline');
+    if (!existingLocal || existingLocal.deleted) return null;
+    const saved = upsertLocalRecord({
+      scopeKey: scopeForUser(userId),
+      recordType: 'memory',
+      recordId: memoryId,
+      payload: localPayload,
+      title: input.title,
+      keywords,
+      updatedAtMs: now.getTime(),
+      syncStatus: 'pending',
+    });
+    return serializeMemoryRow(recordToMemoryRow(userId, memoryId, saved.payload, saved.updatedAtMs));
   }
 }
 
 export async function deleteMemoryForUser(userId: number, memoryId: string): Promise<boolean> {
-  if (!isDatabaseConfigured) {
-    const existing = mockMemoriesById.get(memoryId);
-    if (!existing || existing.userId !== userId) {
-      return false;
-    }
-    return mockMemoriesById.delete(memoryId);
+  const localDeleted = softDeleteLocalRecord(scopeForUser(userId), 'memory', memoryId);
+
+  if (!isNeonDatabaseConfigured()) {
+    return localDeleted;
   }
 
   try {
-    const deleted = await db
+    const ready = await ensureNeonSchemaReady();
+    if (!ready) return localDeleted;
+    const deleted = await getNeonDb()
       .delete(memories)
       .where(and(eq(memories.id, memoryId), eq(memories.userId, userId)))
       .returning({ id: memories.id });
-    return deleted.length > 0;
+    return deleted.length > 0 || localDeleted;
   } catch (error) {
-    console.error('Failed to delete memory:', error);
-    throw new Error('Unable to delete memory from the database.', { cause: error });
+    console.warn('Neon delete failed — marked locally for sync:', error instanceof Error ? error.message : 'offline');
+    return localDeleted;
   }
 }
 
 export async function clearMemoriesForUser(userId: number): Promise<number> {
-  if (!isDatabaseConfigured) {
-    let count = 0;
-    for (const [id, row] of mockMemoriesById.entries()) {
-      if (row.userId === userId) {
-        mockMemoriesById.delete(id);
-        count++;
-      }
-    }
-    return count;
+  const localRecords = listLocalRecords({
+    scopeKey: scopeForUser(userId),
+    recordType: 'memory',
+    includeDeleted: false,
+  });
+  for (const rec of localRecords) {
+    softDeleteLocalRecord(scopeForUser(userId), 'memory', rec.recordId);
+  }
+
+  if (!isNeonDatabaseConfigured()) {
+    return localRecords.length;
   }
 
   try {
-    const deleted = await db
+    const ready = await ensureNeonSchemaReady();
+    if (!ready) return localRecords.length;
+    const deleted = await getNeonDb()
       .delete(memories)
       .where(eq(memories.userId, userId))
       .returning({ id: memories.id });
-    return deleted.length;
+    return Math.max(deleted.length, localRecords.length);
   } catch (error) {
-    console.error('Failed to clear memories:', error);
-    throw new Error('Unable to clear memories from the database.', { cause: error });
+    console.warn('Neon clear failed — local records marked pending deletion:', error instanceof Error ? error.message : 'offline');
+    return localRecords.length;
   }
 }

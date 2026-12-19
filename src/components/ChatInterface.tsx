@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertCircle, ArrowUp, Check, Loader2, Plus, ShieldAlert, Trash2 } from 'lucide-react';
+import { AlertCircle, ArrowUp, Check, ChevronDown, Loader2, Plus, ShieldAlert, Trash2 } from 'lucide-react';
 import { getEmotionProfile } from '../controllers/EmotionController';
 import type { ConversationThread, PendingSensitiveMemory } from '../types/jarvis';
 
@@ -29,6 +29,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
   onSendMessage,
 }) => {
   const [draft, setDraft] = useState('');
+  const [openDetailsId, setOpenDetailsId] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const activeThread = threads.find((t) => t.id === activeThreadId) ?? threads[0];
 
@@ -221,6 +222,123 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                     )}
                     <span>{msg.content}</span>
                   </div>
+                  {!isUser &&
+                    !msg.isError &&
+                    (msg.collaboration || msg.goalPlan || msg.qualityReview || msg.transparency) && (
+                      <div className="mt-1.5 w-full max-w-[82%]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOpenDetailsId(openDetailsId === msg.id ? null : msg.id)
+                          }
+                          aria-expanded={openDetailsId === msg.id}
+                          className="inline-flex items-center gap-1 text-[11px] text-[#6B6B76] transition-colors hover:text-[#A1A1AA]"
+                        >
+                          <ChevronDown
+                            className={`h-3 w-3 transition-transform ${
+                              openDetailsId === msg.id ? 'rotate-180' : ''
+                            }`}
+                          />
+                          <span>Intelligence details</span>
+                        </button>
+                        {openDetailsId === msg.id && (
+                          <div className="mt-2 space-y-3 rounded-xl border border-white/[0.06] bg-[#09090D] p-3.5 text-[11.5px] leading-relaxed text-[#A1A1AA]">
+                            {msg.collaboration && (
+                              <div>
+                                <div className="font-medium text-[#D4D4DC]">
+                                  Agent coordination · Lead: {msg.collaboration.leadAgent}
+                                </div>
+                                <div>
+                                  {msg.collaboration.collaborators
+                                    .map((c) => c.agent)
+                                    .join(' → ')}
+                                </div>
+                                <div className="text-[#6B6B76]">{msg.collaboration.conflictGuard}</div>
+                              </div>
+                            )}
+                            {msg.goalPlan && (
+                              <div className="border-t border-white/[0.06] pt-2.5 space-y-1">
+                                <div className="font-medium text-[#D4D4DC]">
+                                  Goal plan · {msg.goalPlan.category.replace(/_/g, ' ')}
+                                </div>
+                                {msg.goalPlan.essentialQuestions.length > 0 && (
+                                  <div className="text-[#8B8B96]">
+                                    Questions: {msg.goalPlan.essentialQuestions.join(' · ')}
+                                  </div>
+                                )}
+                                <ol className="list-decimal pl-4 space-y-0.5 text-[#8B8B96]">
+                                  {msg.goalPlan.steps.map((s) => (
+                                    <li key={s.id}>
+                                      {s.title} <span className="text-[#5C5C66]">({s.agent})</span>
+                                    </li>
+                                  ))}
+                                </ol>
+                                {msg.goalPlan.requiresApproval && msg.goalPlan.approvalReason && (
+                                  <div className="text-amber-300">
+                                    Approval required: {msg.goalPlan.approvalReason}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {msg.qualityReview && (
+                              <div className="border-t border-white/[0.06] pt-2.5 space-y-1">
+                                <div className="font-medium text-[#D4D4DC]">
+                                  Quality review · Relevant: {msg.qualityReview.relevant} · Grounding:{' '}
+                                  {msg.qualityReview.groundedInCapabilities} · Complete:{' '}
+                                  {msg.qualityReview.taskComplete}
+                                </div>
+                                <div className="text-[#8B8B96]">
+                                  {msg.qualityReview.improvementNote}
+                                </div>
+                                {msg.qualityReview.toolsExecuted.length > 0 && (
+                                  <div className="text-[#6B6B76]">
+                                    Tools: {msg.qualityReview.toolsExecuted.join(', ')}
+                                  </div>
+                                )}
+                                {msg.qualityReview.missedRequirements.length > 0 && (
+                                  <div className="text-amber-300">
+                                    Notes: {msg.qualityReview.missedRequirements.join(' · ')}
+                                  </div>
+                                )}
+                                {msg.qualityReview.errorsDetected.length > 0 && (
+                                  <div className="text-red-300">
+                                    Warnings: {msg.qualityReview.errorsDetected.join(' · ')}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {msg.transparency && (
+                              <div className="border-t border-white/[0.06] pt-2.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                                <div>
+                                  <span className="text-[#D4D4DC]">Knows:</span>{' '}
+                                  {msg.transparency.knows.join(' · ') || '—'}
+                                </div>
+                                <div>
+                                  <span className="text-[#D4D4DC]">Infers:</span>{' '}
+                                  {msg.transparency.infers.join(' · ') || '—'}
+                                </div>
+                                <div>
+                                  <span className="text-[#D4D4DC]">Uncertain:</span>{' '}
+                                  {msg.transparency.uncertain.join(' · ') || 'None noted'}
+                                </div>
+                                <div>
+                                  <span className="text-[#D4D4DC]">Doing now:</span>{' '}
+                                  {msg.transparency.doingNow.join(' · ') || '—'}
+                                </div>
+                                <div>
+                                  <span className="text-[#D4D4DC]">Completed:</span>{' '}
+                                  {msg.transparency.completed.join(' · ') || '—'}
+                                </div>
+                                <div>
+                                  <span className="text-[#D4D4DC]">Requires approval:</span>{' '}
+                                  {msg.transparency.requiresApproval.join(' · ') || 'None'}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                 </div>
               );
             })}

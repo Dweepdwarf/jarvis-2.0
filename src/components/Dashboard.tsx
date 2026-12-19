@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { getEmotionProfile } from '../controllers/EmotionController';
 import { getSphereStateProfile } from '../controllers/SphereStateController';
+import type { MicPrivacyInfo } from '../services/voiceEngine';
 import type { EmotionKey, JarvisSettings, SphereState, VoiceTransportMode } from '../types/jarvis';
 import { AtomicSphere } from './sphere/AtomicSphere';
 import { VoiceInterface } from './VoiceInterface';
@@ -11,17 +11,33 @@ interface DashboardProps {
   audioLevel: number;
   settings: JarvisSettings;
   lastAssistantReply: string | null;
+  replyVisible?: boolean;
   isGenerating: boolean;
   chatError: string | null;
   voiceActive: boolean;
   micActive: boolean;
+  wakeStandbyActive: boolean;
+  conversationActive: boolean;
+  micPrivacyInfo: MicPrivacyInfo;
   transportMode: VoiceTransportMode;
   voiceCaption: string;
+  openRouterConfigured?: boolean | null;
+  isOnline?: boolean;
   onSendMessage: (text: string) => void;
-  onToggleVoice: () => void;
+  onToggleConversationMic: () => void;
+  onToggleWakeStandby: () => void;
+  onToggleMasterMic: () => void;
   onInterruptSpeech: () => void;
   onEnterFloatingMode: () => void;
 }
+
+const PRIVACY_TONE_CLASS: Record<MicPrivacyInfo['tone'], string> = {
+  emerald: 'text-emerald-300/95',
+  violet: 'text-[var(--jarvis-accent-soft)]',
+  muted: 'text-[#6E6E7A]',
+  danger: 'text-red-300/95',
+  amber: 'text-amber-300/90',
+};
 
 export const Dashboard: React.FC<DashboardProps> = ({
   emotion,
@@ -29,30 +45,47 @@ export const Dashboard: React.FC<DashboardProps> = ({
   audioLevel,
   settings,
   lastAssistantReply,
+  replyVisible = true,
   isGenerating,
   chatError,
   voiceActive,
   micActive,
+  wakeStandbyActive,
+  conversationActive,
+  micPrivacyInfo,
   transportMode,
   voiceCaption,
+  openRouterConfigured = null,
+  isOnline = true,
   onSendMessage,
-  onToggleVoice,
+  onToggleConversationMic,
+  onToggleWakeStandby,
+  onToggleMasterMic,
   onInterruptSpeech,
   onEnterFloatingMode,
 }) => {
   const [disintegration, setDisintegration] = useState(0);
-
-  const emotionProfile = getEmotionProfile(emotion);
   const stateProfile = getSphereStateProfile(sphereState);
-  const isDisintegrated = disintegration > 0.5;
+  const appearance = settings.sphereAppearance;
 
   const handleResetView = () => {
     setDisintegration(0);
   };
 
+  const connectionLabel = !isOnline
+    ? 'Offline'
+    : openRouterConfigured === true
+      ? 'OpenRouter ready'
+      : openRouterConfigured === false
+        ? 'API key needed'
+        : 'Online';
+
+  const hasVisibleReply = Boolean(lastAssistantReply && replyVisible && !chatError);
+  const hasCenterNotice = Boolean(chatError || lastAssistantReply);
+
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[#050507]">
-      {/* Full-bleed interactive 3D sphere stage so zoomed & disintegrated atoms flow freely */}
+      {/* Full-bleed interactive 3D sphere stage */}
       <div className="absolute inset-0 z-0">
         <AtomicSphere
           emotion={emotion}
@@ -64,6 +97,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
           energyPulse={settings.sphereEnergyPulse}
           colorMode={settings.sphereColorMode}
           customPalette={settings.sphereCustomPalette}
+          appearance={appearance}
+          performanceMode={appearance?.performanceMode}
           particleQuality={settings.particleQuality}
           reducedMotion={settings.reducedMotion}
           mouseSensitivity={settings.mouseSensitivity}
@@ -77,60 +112,97 @@ export const Dashboard: React.FC<DashboardProps> = ({
         />
       </div>
 
-      {/* Top quiet metadata bar — minimal, no emotion selector or dropdown */}
-      <div className="pointer-events-none relative z-10 flex items-center justify-between px-6 pt-5 pb-2">
-        <div className="flex items-center gap-2 text-[12px] tracking-[0.01em] text-[#8B8B96]">
-          <span>{stateProfile.label}</span>
-          <span aria-hidden="true" className="text-[#40404A]">
+      {/* Minimal quiet HUD strip — unboxed inline typography */}
+      <header className="pointer-events-none relative z-10 flex items-center justify-between px-6 pt-5 pb-2">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] tracking-[0.015em] text-[#9A9AA6]">
+          <span className="text-[#E4E4EA]">{stateProfile.label}</span>
+          <span aria-hidden="true" className="text-[#3C3C46]">
             ·
           </span>
-          <span>{emotionProfile.label}</span>
-          <span aria-hidden="true" className="text-[#40404A]">
+          <span className={!isOnline ? 'text-amber-300/80' : ''}>{connectionLabel}</span>
+          <span aria-hidden="true" className="text-[#3C3C46]">
             ·
           </span>
-          <span className="text-[#5C5C66]">
-            {isDisintegrated
-              ? 'Disintegrated'
-              : micActive
-                ? 'Mic active'
-                : isGenerating
-                  ? 'Generating'
-                  : 'OpenRouter chat'}
+          <span className={PRIVACY_TONE_CLASS[micPrivacyInfo.tone]}>
+            {micPrivacyInfo.label}
           </span>
-        </div>
-      </div>
-
-      {/* Unobstructed central space letting pointer drags reach the 3D sphere */}
-      <div className="pointer-events-none relative z-10 flex flex-1 flex-col items-center justify-end pb-4 min-h-0 px-4">
-        <div className="text-center max-w-xl px-4">
-          <h1
-            className="text-[clamp(1.75rem,3vw,2.25rem)] font-medium tracking-[-0.02em] text-[#F2F2F5] leading-[1.15] drop-shadow-[0_2px_16px_rgba(5,5,7,0.85)]"
-            style={{ textWrap: 'balance' }}
-          >
-            Good evening.
-          </h1>
-          <p className="mt-1.5 text-[14px] font-normal tracking-[0.01em] text-[#C4C4CE] drop-shadow-[0_1px_12px_rgba(5,5,7,0.9)]">
-            I&apos;m here. What shall we do?
-          </p>
-
-          {chatError ? (
-            <p
-              role="alert"
-              className="pointer-events-auto mt-3 max-w-[54ch] mx-auto rounded-xl border border-red-500/30 bg-[#1A090B]/88 backdrop-blur-md px-4 py-2.5 text-[13px] leading-relaxed text-red-200 shadow-lg animate-fade-in"
-            >
-              {chatError}
-            </p>
-          ) : (
-            lastAssistantReply && (
-              <p className="pointer-events-auto mt-3 max-w-[54ch] mx-auto max-h-[140px] overflow-y-auto rounded-xl border border-white/[0.09] bg-[#050507]/82 backdrop-blur-md px-4 py-2.5 text-[13px] leading-relaxed text-[#F2F2F5] shadow-lg whitespace-pre-wrap animate-fade-in">
-                {lastAssistantReply}
-              </p>
-            )
+          {appearance?.locked && (
+            <>
+              <span aria-hidden="true" className="text-[#3C3C46]">
+                ·
+              </span>
+              <span className="text-[var(--jarvis-accent-soft)]">Palette locked</span>
+            </>
           )}
         </div>
 
-        <p className="mt-4 text-[11px] tracking-[0.01em] text-[#8B8B96] drop-shadow-[0_1px_10px_rgba(5,5,7,0.95)]">
-          Drag to orbit · Shift-drag to move · Scroll to disintegrate · Double-click to reset
+        <div className="hidden sm:flex items-center gap-2 text-[11px] tracking-[0.02em] text-[#5C5C68]">
+          <span>{appearance?.activePaletteName ?? 'Obsidian Violet'}</span>
+        </div>
+      </header>
+
+      {/* Transparent holographic response display floating beside the sphere (desktop) */}
+      {hasVisibleReply && (
+        <aside
+          aria-live="polite"
+          className="pointer-events-auto hidden lg:flex lg:flex-col fixed right-10 top-1/2 z-20 -translate-y-1/2 max-w-[330px] max-h-[52vh] overflow-y-auto pr-1 transition-all duration-700 ease-out"
+          style={{
+            opacity: replyVisible ? 1 : 0,
+          }}
+        >
+          <div className="flex gap-3.5 items-stretch">
+            <div
+              aria-hidden="true"
+              className="w-px shrink-0 bg-gradient-to-b from-transparent via-[var(--jarvis-accent-soft)]/55 to-transparent"
+            />
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium uppercase tracking-[0.14em] text-[#8B8B96]">
+                JARVIS
+              </p>
+              <p
+                className="text-[13.5px] leading-[1.68] text-[#F2F2F5]/95 whitespace-pre-wrap"
+                style={{
+                  textShadow: '0 1px 18px rgba(5,5,7,0.95), 0 0 28px rgba(124,58,237,0.18)',
+                }}
+              >
+                {lastAssistantReply}
+              </p>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {/* Unobstructed central space letting pointer drags reach the 3D sphere */}
+      <div className="pointer-events-none relative z-10 flex flex-1 flex-col items-center justify-end pb-3 min-h-0 px-4">
+        {hasCenterNotice && (
+          <div className="text-center max-w-xl px-4">
+            {chatError ? (
+              <p
+                role="alert"
+                className="pointer-events-auto mb-2.5 max-w-[54ch] mx-auto rounded-xl border border-red-500/30 bg-[#1A090B]/90 px-4 py-2.5 text-[13px] leading-relaxed text-red-200 animate-fade-in"
+              >
+                {chatError}
+              </p>
+            ) : (
+              lastAssistantReply && (
+                <p
+                  aria-live="polite"
+                  className={`pointer-events-auto lg:hidden mb-2.5 max-w-[52ch] mx-auto max-h-[140px] overflow-y-auto px-3 py-1 text-[13.5px] leading-[1.62] text-[#F2F2F5]/95 whitespace-pre-wrap transition-all duration-700 ${
+                    replyVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-1 pointer-events-none'
+                  }`}
+                  style={{
+                    textShadow: '0 1px 18px rgba(5,5,7,0.96), 0 0 24px rgba(124,58,237,0.2)',
+                  }}
+                >
+                  {lastAssistantReply}
+                </p>
+              )
+            )}
+          </div>
+        )}
+
+        <p className="text-[11px] tracking-[0.015em] text-[#6E6E7A]">
+          Drag to orbit · Shift-drag to move · Double-click to reset
         </p>
       </div>
 
@@ -142,10 +214,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
           isGenerating={isGenerating}
           voiceActive={voiceActive}
           micActive={micActive}
+          wakeStandbyActive={wakeStandbyActive}
+          conversationActive={conversationActive}
+          masterMicEnabled={settings.masterMicEnabled}
+          wakeWordEnabled={settings.wakeWordEnabled}
+          micPrivacyInfo={micPrivacyInfo}
           transportMode={transportMode}
           voiceCaption={chatError ? '' : voiceCaption}
+          preferredLanguage={settings.preferredLanguage}
+          emotionalVoiceDelivery={settings.emotionalVoiceDelivery}
           onSendMessage={onSendMessage}
-          onToggleVoice={onToggleVoice}
+          onToggleConversationMic={onToggleConversationMic}
+          onToggleWakeStandby={onToggleWakeStandby}
+          onToggleMasterMic={onToggleMasterMic}
           onInterruptSpeech={onInterruptSpeech}
           onEnterFloatingMode={onEnterFloatingMode}
         />

@@ -152,10 +152,6 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const loadSnapshot = useCallback(async () => {
-    if (!isAuthenticated) {
-      setSnapshot(null);
-      return;
-    }
     setCentreLoading(true);
     setCentreError(null);
     try {
@@ -169,11 +165,11 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     } finally {
       setCentreLoading(false);
     }
-  }, [isAuthenticated]);
+  }, []);
 
   useEffect(() => {
     void loadSnapshot();
-  }, [loadSnapshot]);
+  }, [loadSnapshot, isAuthenticated]);
 
   const flashNotice = (msg: string) => {
     setNotice(msg);
@@ -500,80 +496,67 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
             </h1>
             <p className="mt-1.5 text-[14px] text-[#8B8B96]">
               {isAuthenticated
-                ? `Private, persistent memory across conversations, projects, knowledge, and preferences for ${userEmail ?? 'your account'}.`
-                : 'Sign in with Google to enable private, persistent memory across conversations and projects.'}
+                ? `Private local-first memory across conversations, projects, knowledge, and preferences for ${userEmail ?? 'your account'}.`
+                : 'Local-first memory stored persistently in SQLite on this device. Connect your own Neon database in Settings → Database for cloud sync.'}
             </p>
           </div>
 
-          {isAuthenticated && (
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {!isAuthenticated && (
               <button
                 type="button"
-                role="switch"
-                aria-checked={autoExtraction}
-                onClick={() => void onToggleAutoExtraction(!autoExtraction)}
-                className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors ${
-                  autoExtraction
-                    ? 'border-white/[0.16] bg-white/[0.07] text-[#F2F2F5]'
-                    : 'border-white/[0.06] bg-transparent text-[#8B8B96]'
-                }`}
+                disabled={authLoading}
+                onClick={() => void onSignIn()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-transparent px-3 py-1.5 text-[12px] font-medium text-[#A1A1AA] hover:border-white/[0.2] hover:text-[#F2F2F5]"
               >
-                <span>Auto-extract</span>
-                <span className="text-[11px] opacity-75">{autoExtraction ? 'On' : 'Off'}</span>
+                {authLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <LogIn className="h-3.5 w-3.5" />
+                )}
+                Optional sign-in
               </button>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={emotionalEnabled}
-                onClick={() => void handleToggleEmotionalMemory()}
-                className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors ${
-                  emotionalEnabled
-                    ? 'border-white/[0.16] bg-white/[0.07] text-[#F2F2F5]'
-                    : 'border-white/[0.06] bg-transparent text-[#8B8B96]'
-                }`}
-              >
-                <span>Emotional memory</span>
-                <span className="text-[11px] opacity-75">{emotionalEnabled ? 'On' : 'Off'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowAddForm((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.16] bg-white/[0.09] px-3 py-1.5 text-[12px] font-medium text-[#F2F2F5] hover:bg-white/[0.14]"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Add memory
-              </button>
-            </div>
-          )}
-        </header>
-
-        {/* Sign-in gate */}
-        {!isAuthenticated ? (
-          <div className="rounded-xl border border-white/[0.06] bg-[#0B0B0F] p-8 text-center">
-            <ShieldAlert className="mx-auto h-7 w-7 text-[#8B8B96]" />
-            <h2 className="mt-3 text-[16px] font-medium text-[#F2F2F5]">
-              Sign in to access your private memory
-            </h2>
-            <p className="mx-auto mt-1.5 max-w-md text-[13px] text-[#8B8B96]">
-              Every memory, project workspace, preference, and emotional context cue is isolated to
-              your account.
-            </p>
+            )}
             <button
               type="button"
-              disabled={authLoading}
-              onClick={() => void onSignIn()}
-              className="mt-5 inline-flex items-center gap-2 rounded-lg border border-white/[0.16] bg-white/[0.08] px-4 py-2 text-[13px] font-medium text-[#F2F2F5] hover:bg-white/[0.14]"
+              role="switch"
+              aria-checked={autoExtraction}
+              onClick={() => void onToggleAutoExtraction(!autoExtraction)}
+              className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors ${
+                autoExtraction
+                  ? 'border-white/[0.16] bg-white/[0.07] text-[#F2F2F5]'
+                  : 'border-white/[0.06] bg-transparent text-[#8B8B96]'
+              }`}
             >
-              {authLoading ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <LogIn className="h-4 w-4" />
-              )}
-              Sign in with Google
+              <span>Auto-extract</span>
+              <span className="text-[11px] opacity-75">{autoExtraction ? 'On' : 'Off'}</span>
+            </button>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={emotionalEnabled}
+              onClick={() => void handleToggleEmotionalMemory()}
+              className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors ${
+                emotionalEnabled
+                  ? 'border-white/[0.16] bg-white/[0.07] text-[#F2F2F5]'
+                  : 'border-white/[0.06] bg-transparent text-[#8B8B96]'
+              }`}
+            >
+              <span>Emotional memory</span>
+              <span className="text-[11px] opacity-75">{emotionalEnabled ? 'On' : 'Off'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAddForm((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.16] bg-white/[0.09] px-3 py-1.5 text-[12px] font-medium text-[#F2F2F5] hover:bg-white/[0.14]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add memory
             </button>
           </div>
-        ) : (
-          <>
+        </header>
+
+        <>
             {/* Status / error banners */}
             {centreError && (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-red-400/25 bg-red-500/10 px-4 py-2.5 text-[13px] text-red-200">
@@ -1581,7 +1564,6 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
               </>
             )}
           </>
-        )}
       </div>
 
       {/* Version History Drawer */}

@@ -2,6 +2,7 @@ export type NavSection =
   | 'home'
   | 'conversations'
   | 'memory'
+  | 'intelligence'
   | 'agents'
   | 'tools'
   | 'projects'
@@ -162,6 +163,13 @@ export type VoiceSessionStatus =
 
 export type MicPermissionState = 'unknown' | 'prompt' | 'granted' | 'denied' | 'unsupported';
 
+export type MicPrivacyState =
+  | 'wake-standby'
+  | 'conversation-active'
+  | 'disabled'
+  | 'permission-denied'
+  | 'unavailable';
+
 export type VoiceOutputProvider = 'auto' | 'elevenlabs' | 'browser';
 
 export interface EmotionalVoiceModulation {
@@ -185,6 +193,60 @@ export interface EmotionalVoiceModulation {
   deliveryStyle: string;
 }
 
+export type SphereColorMode =
+  | 'automatic'
+  | 'single'
+  | 'dual'
+  | 'multi'
+  | 'gradient'
+  | 'custom'
+  | 'emotion';
+
+export type SphereGradientMode = 'radial' | 'linear' | 'animated';
+
+export type SphereColorHarmony =
+  | 'monochromatic'
+  | 'complementary'
+  | 'analogous'
+  | 'triadic'
+  | 'tetradic'
+  | 'split-complementary'
+  | 'custom';
+
+export type SpherePriorityLevel =
+  | 'command'
+  | 'locked'
+  | 'saved'
+  | 'autonomous'
+  | 'default';
+
+export type SphereLayerKey =
+  | 'core'
+  | 'innerParticles'
+  | 'middleParticles'
+  | 'outerParticles'
+  | 'orbitalRings'
+  | 'orbitalParticles'
+  | 'connectingLines'
+  | 'floatingParticles'
+  | 'highlights'
+  | 'outerGlow'
+  | 'energyWaves'
+  | 'envLighting';
+
+export interface SphereLayerConfig {
+  color: string;
+  brightness: number; // 0.0 to 2.0
+  saturation: number; // 0.0 to 1.8
+  opacity: number; // 0.0 to 1.0
+  glowIntensity: number; // 0.0 to 2.0
+  density: number; // 0.0 to 1.0
+  speed: number; // 0.0 to 2.5
+  rotation: number; // 0.0 to 2.5
+  animationIntensity: number; // 0.0 to 2.0
+  transitionDuration: number; // 0.1 to 3.0 seconds
+}
+
 export interface SphereCustomPalette {
   primary: string;
   secondary: string;
@@ -196,7 +258,36 @@ export interface SphereCustomPalette {
 export interface SavedSpherePalette {
   id: string;
   name: string;
+  description?: string;
+  mode?: SphereColorMode;
+  harmony?: SphereColorHarmony;
   palette: SphereCustomPalette;
+  gradientStops?: string[];
+  gradientMode?: SphereGradientMode;
+  layers?: Partial<Record<SphereLayerKey, Partial<SphereLayerConfig>>>;
+  reasoning?: string;
+  createdAtIso?: string;
+}
+
+export interface SphereAppearanceConfig {
+  mode: SphereColorMode;
+  locked: boolean;
+  priority: SpherePriorityLevel;
+  activePaletteName: string;
+  harmony: SphereColorHarmony;
+  gradientMode: SphereGradientMode;
+  gradientStops: string[];
+  gradientSpeed: number; // 0.1 to 2.5
+  glowIntensity: number; // 0.2 to 2.0
+  particleDensity: number; // 0.2 to 1.0
+  orbitalSpeed: number; // 0.2 to 2.5
+  animationIntensity: number; // 0.2 to 2.0
+  transitionSpeed: number; // 0.2 to 2.5
+  performanceMode: boolean;
+  layers: Record<SphereLayerKey, SphereLayerConfig>;
+  blendEmotion: EmotionKey | null;
+  blendAmount: number; // 0.0 to 1.0
+  lastReasoning: string;
 }
 
 export type InterfaceDensity = 'comfortable' | 'compact';
@@ -206,6 +297,7 @@ export interface JarvisSettings {
   accentColor: string;
   interfaceDensity: InterfaceDensity;
   autoFadeHomeReply: boolean;
+  sidebarCollapsed: boolean;
   // Live Date & Time
   showClockOnHome: boolean;
   clockFormat: '12h' | '24h';
@@ -218,8 +310,9 @@ export interface JarvisSettings {
   sphereBrightness: number; // 0.55 to 1.35
   sphereOpacity: number; // 0.45 to 1.0
   sphereEnergyPulse: number; // 0.3 to 1.8
-  sphereColorMode: 'emotion' | 'custom';
+  sphereColorMode: SphereColorMode;
   sphereCustomPalette: SphereCustomPalette;
+  sphereAppearance: SphereAppearanceConfig;
   savedPalettes: SavedSpherePalette[];
   particleQuality: ParticleQuality;
   reducedMotion: boolean;
@@ -239,7 +332,9 @@ export interface JarvisSettings {
   motionStabilization: number; // 0.2 to 1.0
   // Voice & Conversation preferences
   listeningMode: ListeningMode;
+  masterMicEnabled: boolean;
   wakeWordEnabled: boolean;
+  sleepCommands: string[];
   chimeEnabled: boolean;
   speechPace: number; // 0.7 to 1.4
   voiceVolume: number; // 0.0 to 1.0
@@ -283,6 +378,10 @@ export interface ChatMessage {
   emotionAnalysis?: EmotionAnalysis;
   viaVoice?: boolean;
   language?: string;
+  goalPlan?: GoalPlan;
+  collaboration?: AgentCollaborationPlan;
+  qualityReview?: QualityReview;
+  transparency?: TransparencyBlock;
 }
 
 export interface ConversationThread {
@@ -671,4 +770,192 @@ export interface GestureBinding {
   action: string;
   description: string;
   enabled: boolean;
+}
+
+// --- Autonomous Intelligence Architecture 1.0 ---
+
+export type AutonomousTaskStatus =
+  | 'queued'
+  | 'awaiting_approval'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export type AutonomousTaskKind =
+  | 'research'
+  | 'planning'
+  | 'analysis'
+  | 'document'
+  | 'project_review'
+  | 'quality_check'
+  | 'reminder';
+
+export type GoalCategory =
+  | 'immediate_task'
+  | 'long_term_project'
+  | 'preference'
+  | 'unfinished_work'
+  | 'optional_improvement';
+
+export type ApprovalRiskLevel = 'none' | 'sensitive' | 'external' | 'destructive' | 'security';
+
+export interface CapabilityItem {
+  key: string;
+  label: string;
+  available: boolean;
+  runtime: 'browser' | 'server' | 'future-native';
+  detail: string;
+}
+
+export interface SelfAwarenessSnapshot {
+  online: boolean;
+  openRouterConfigured: boolean;
+  connectedModel: string;
+  fallbackModel: string | null;
+  elevenLabsConfigured: boolean;
+  micPrivacyState: MicPrivacyState;
+  micActive: boolean;
+  wakeStandbyActive: boolean;
+  masterMicEnabled: boolean;
+  sphereState: SphereState;
+  emotion: EmotionKey;
+  availableAgents: string[];
+  unavailableAgents: string[];
+  availableTools: CapabilityItem[];
+  runningTasksCount: number;
+  awaitingApprovalCount: number;
+  failedTasksCount: number;
+  limitations: string[];
+  capturedAtIso: string;
+}
+
+export interface SituationalContext {
+  activeSection: NavSection;
+  activeThreadTitle?: string | null;
+  activeProjectName?: string | null;
+  ongoingTaskTitle?: string | null;
+  isAuthenticated: boolean;
+  openRouterConfigured: boolean;
+  online: boolean;
+  recentErrorsCount?: number;
+}
+
+export interface AgentCollaborator {
+  agent: string;
+  role: string;
+  inputNeeded: string;
+}
+
+export interface AgentCollaborationPlan {
+  leadAgent: string;
+  collaborators: AgentCollaborator[];
+  multiAgent: boolean;
+  coordinationReason: string;
+  conflictGuard: string;
+}
+
+export interface GoalPlanStep {
+  id: string;
+  title: string;
+  agent: string;
+  requiresApproval: boolean;
+  approvalReason?: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
+}
+
+export interface GoalPlan {
+  id: string;
+  objective: string;
+  category: GoalCategory;
+  essentialQuestions: string[];
+  steps: GoalPlanStep[];
+  collaboration: AgentCollaborationPlan;
+  requiresApproval: boolean;
+  riskLevel: ApprovalRiskLevel;
+  approvalReason?: string;
+  createdAtIso: string;
+}
+
+export interface QualityReview {
+  relevant: 'pass' | 'warn';
+  groundedInCapabilities: 'pass' | 'warn';
+  taskComplete: 'pass' | 'partial' | 'unknown';
+  missedRequirements: string[];
+  toolsExecuted: string[];
+  errorsDetected: string[];
+  improvementNote: string;
+  checkedAtIso: string;
+}
+
+export interface TransparencyBlock {
+  knows: string[];
+  infers: string[];
+  uncertain: string[];
+  doingNow: string[];
+  completed: string[];
+  requiresApproval: string[];
+}
+
+export interface AutonomousTaskRecord {
+  id: string;
+  title: string;
+  prompt: string;
+  kind: AutonomousTaskKind;
+  status: AutonomousTaskStatus;
+  progressNote: string;
+  agent: string;
+  collaborators: string[];
+  requiresApproval: boolean;
+  approvalReason?: string;
+  riskLevel: ApprovalRiskLevel;
+  delaySeconds?: number;
+  createdAtIso: string;
+  startedAtIso?: string;
+  finishedAtIso?: string;
+  dueAtIso?: string;
+  executionModel?: string;
+  resultSummary?: string;
+  qualityReview?: QualityReview;
+  error?: string;
+  cancelledByUser?: boolean;
+}
+
+export interface ProactiveInsight {
+  id: string;
+  kind:
+    | 'incomplete_task'
+    | 'execution_failure'
+    | 'improvement'
+    | 'missing_info'
+    | 'background_complete'
+    | 'approval_needed';
+  title: string;
+  detail: string;
+  requiresApproval: boolean;
+  relatedTaskId?: string;
+  createdAtIso: string;
+}
+
+export interface SelfImprovementProposal {
+  id: string;
+  category: 'recurring_error' | 'workflow' | 'integration' | 'task_failure' | 'interface';
+  title: string;
+  evidence: string;
+  recommendation: string;
+  approvalRequired: true;
+  requiresBackupAndTests: true;
+  createdAtIso: string;
+}
+
+export interface ClientSituationalState {
+  online: boolean;
+  activeSection: NavSection;
+  activeThreadTitle?: string | null;
+  micPrivacyState: MicPrivacyState;
+  micActive: boolean;
+  wakeStandbyActive: boolean;
+  masterMicEnabled: boolean;
+  sphereState: SphereState;
+  emotion: EmotionKey;
 }

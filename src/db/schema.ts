@@ -484,6 +484,76 @@ export const memoryFeedback = pgTable(
   ],
 );
 
+/**
+ * 16. attachments_metadata — file references & metadata stored outside PostgreSQL
+ */
+export const attachmentsMetadata = pgTable(
+  'attachments_metadata',
+  {
+    id: text('id').primaryKey(),
+    scopeKey: text('scope_key').notNull(),
+    fileName: text('file_name').notNull(),
+    mimeType: text('mime_type').notNull(),
+    sizeBytes: integer('size_bytes').notNull().default(0),
+    storageRef: text('storage_ref').notNull(),
+    sha256: text('sha256'),
+    relatedRecordId: text('related_record_id'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('attachments_meta_scope_idx').on(table.scopeKey, table.updatedAt),
+  ],
+);
+
+/**
+ * 17. neon_sync_records — cloud-side versioned sync envelope preventing duplicates & safe conflict merges
+ */
+export const neonSyncRecords = pgTable(
+  'neon_sync_records',
+  {
+    id: text('id').primaryKey(),
+    scopeKey: text('scope_key').notNull(),
+    recordType: text('record_type').notNull(),
+    recordId: text('record_id').notNull(),
+    payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+    version: integer('version').notNull().default(1),
+    updatedAtMs: text('updated_at_ms').notNull(),
+    deleted: boolean('deleted').notNull().default(false),
+    syncedAt: timestamp('synced_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('neon_sync_records_scope_type_id_uidx').on(
+      table.scopeKey,
+      table.recordType,
+      table.recordId,
+    ),
+    index('neon_sync_records_scope_updated_idx').on(table.scopeKey, table.updatedAtMs),
+  ],
+);
+
+/**
+ * 18. sync_state — per-scope synchronization checkpoints and health status
+ */
+export const syncState = pgTable('sync_state', {
+  scopeKey: text('scope_key').primaryKey(),
+  lastSuccessfulSyncAt: timestamp('last_successful_sync_at'),
+  lastSyncStatus: text('last_sync_status').notNull().default('idle'),
+  pendingCount: integer('pending_count').notNull().default(0),
+  failedCount: integer('failed_count').notNull().default(0),
+  lastError: text('last_error'),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+/**
+ * 19. schema_migrations — tracks applied Neon database schema versions
+ */
+export const schemaMigrations = pgTable('schema_migrations', {
+  version: integer('version').primaryKey(),
+  description: text('description').notNull(),
+  appliedAt: timestamp('applied_at').defaultNow().notNull(),
+});
+
 export type UserRow = typeof users.$inferSelect;
 export type MemoryRow = typeof memories.$inferSelect;
 export type MemoryCategoryRow = typeof memoryCategories.$inferSelect;
@@ -500,3 +570,7 @@ export type EmotionalInteractionPatternRow = typeof emotionalInteractionPatterns
 export type MemoryRetrievalLogRow = typeof memoryRetrievalLogs.$inferSelect;
 export type MemoryVersionRow = typeof memoryVersions.$inferSelect;
 export type MemoryFeedbackRow = typeof memoryFeedback.$inferSelect;
+export type AttachmentMetadataRow = typeof attachmentsMetadata.$inferSelect;
+export type NeonSyncRecordRow = typeof neonSyncRecords.$inferSelect;
+export type SyncStateRow = typeof syncState.$inferSelect;
+export type SchemaMigrationRow = typeof schemaMigrations.$inferSelect;
