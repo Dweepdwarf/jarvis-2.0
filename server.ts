@@ -1,0 +1,1446 @@
+import dotenv from 'dotenv';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  clearMemoriesForUser,
+  createMemoryForUser,
+  deleteMemoryForUser,
+  getOrCreateUser,
+  listMemoriesForUser,
+  updateMemoryForUser,
+} from './src/db/memories.ts';
+import {
+  addProjectMemoryNote,
+  addProjectTask,
+  clearAllMemoryTablesForUser,
+  clearEmotionalMemoriesForUser,
+  createKnowledgeMemory,
+  createPersonalMemory,
+  createProject,
+  deleteCategoryMemoriesForUser,
+  deleteConversationForUser,
+  deleteEmotionalContextMemory,
+  deleteEmotionalPattern,
+  deleteKnowledgeMemory,
+  deletePersonalMemory,
+  deleteProject,
+  deleteProjectMemoryNote,
+  deleteProjectTask,
+  deleteUserPreference,
+  exportUserMemoriesJson,
+  getMemoryCentreSnapshot,
+  getMemoryVersionsForUser,
+  importUserMemoriesJson,
+  listProjectsForUser,
+  migrateLegacyMemoriesForUser,
+  recordMemoryFeedback,
+  resolvePersonalMemoryConflict,
+  updateEmotionalPattern,
+  updateKnowledgeMemory,
+  updatePersonalMemory,
+  updateProject,
+  updateProjectTask,
+  updateUserMemoryPreferences,
+  upsertUserPreference,
+} from './src/db/memoryEngine.ts';
+import {
+  optionalAuth,
+  requireAuth,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
+import { validateChatRequest } from './src/services/chatHelpers.ts';
+import {
+  credentialVault,
+  getStorageModeInfo,
+  getUserAiPreferences,
+  resolveScopeKey,
+  updateUserAiPreferences,
+} from './src/services/credentialStore.ts';
+import type { CredentialProviderId } from './src/services/credentialVaultContract.ts';
+import {
+  listElevenLabsVoices,
+  synthesizeElevenLabsSpeech,
+  testElevenLabsConnection,
+} from './src/services/elevenLabsService.ts';
+import { orchestrateJarvisTurn } from './src/services/jarvisOrchestrator.ts';
+import {
+  ALLOWED_MEMORY_CATEGORIES,
+  validateMemoryInput,
+} from './src/services/memoryHelpers.ts';
+import {
+  fetchOpenRouterModels,
+  TASK_CATEGORIES,
+} from './src/services/modelManager.ts';
+import {
+  getSessionUsageStats,
+  OPENROUTER_BASE_URL,
+  testOpenRouterConnection,
+} from './src/services/openRouterService.ts';
+import type {
+  EmotionKey,
+  MemoryCategory,
+  MemoryItem,
+} from './src/types/jarvis.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+
+function stripInternalMemoryFields(
+  memory: MemoryItem & { updatedAtMs?: number; keywords?: string },
+): MemoryItem {
+  const { updatedAtMs: _ms, keywords: _kw, ...rest } = memory;
+  return rest;
+}
+
+function getScopeFromReq(req: AuthRequest): string {
+  return resolveScopeKey(req.user?.uid ?? null);
+}
+
+function isCredentialProviderId(value: string): value is CredentialProviderId {
+  return value === 'openrouter' || value === 'elevenlabs';
+}
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '128kb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, provider: 'openrouter' });
+  });
+
+  // --- Provider & Voice Status (never returns secrets) ---
+  app.get('/api/voice/status', optionalAuth, (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const openRouterStatus = credentialVault.getStatus(scopeKey, 'openrouter');
+    const elevenLabsStatus = credentialVault.getStatus(scopeKey, 'elevenlabs');
+    const prefs = getUserAiPreferences(scopeKey);
+
+    let notes: string;
+    if (openRouterStatus.configured && elevenLabsStatus.configured) {
+      notes =
+        'OpenRouter powers AI responses and ElevenLabs renders voice replies. Local speech recognition captures voice commands in-browser.';
+    } else if (openRouterStatus.configured) {
+      notes =
+        'OpenRouter powers AI responses and local browser speech handles voice input/output. Add an optional ElevenLabs API key in API & Integrations for custom voice synthesis.';
+    } else {
+      notes =
+        'No OpenRouter API key configured yet. Open Settings → API & Integrations (or launch the Setup Wizard) to add your own API key.';
+    }
+
+    res.json({
+      ok: true,
+      openRouterConfigured: openRouterStatus.configured,
+      openRouterSource: openRouterStatus.source,
+      elevenLabsConfigured: elevenLabsStatus.configured,
+      elevenLabsSource: elevenLabsStatus.source,
+      elevenLabsModel: prefs.elevenLabsModelId,
+      elevenLabsDefaultVoiceId: prefs.elevenLabsVoiceId,
+      chatConfigured: openRouterStatus.configured,
+      chatProvider: openRouterStatus.configured ? 'openrouter' : null,
+      chatModel: prefs.primaryModel,
+      fallbackModel: prefs.fallbackModel,
+      languages: {
+        supported: ['en-GB', 'en-IN', 'hi-IN'],
+        planned: ['as-IN'],
+      },
+      notes,
+    });
+  });
+
+  // --- BYOK Encrypted Credential Management ---
+  app.get('/api/credentials', optionalAuth, (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const prefs = getUserAiPreferences(scopeKey);
+    res.json({
+      ok: true,
+      scope: req.user ? 'user' : 'local-workspace',
+      authenticated: Boolean(req.user),
+      storage: getStorageModeInfo(),
+      providers: {
+        openrouter: credentialVault.getStatus(scopeKey, 'openrouter'),
+        elevenlabs: credentialVault.getStatus(scopeKey, 'elevenlabs'),
+      },
+      preferences: prefs,
+      sessionUsage: getSessionUsageStats(),
+      openRouterBaseUrl: OPENROUTER_BASE_URL,
+      taskCategories: TASK_CATEGORIES,
+    });
+  });
+
+  app.put('/api/credentials/:provider', optionalAuth, async (req: AuthRequest, res) => {
+    const provider = String(req.params.provider ?? '').trim().toLowerCase();
+    if (!isCredentialProviderId(provider)) {
+      res.status(400).json({ code: 'INVALID_PROVIDER', error: 'Unsupported provider.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | undefined;
+    const apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : '';
+    if (!apiKey) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'API key is required.' });
+      return;
+    }
+
+    const scopeKey = getScopeFromReq(req);
+
+    // Optional real connection test before/after saving
+    let verification: { ok: boolean; error?: string; info?: unknown; subscription?: unknown } = {
+      ok: true,
+    };
+
+    if (body?.skipTest !== true) {
+      if (provider === 'openrouter') {
+        const testRes = await testOpenRouterConnection(apiKey);
+        if (!testRes.ok) {
+          res.status(testRes.error.status).json({
+            code: testRes.error.code,
+            error: testRes.error.message,
+            verified: false,
+          });
+          return;
+        }
+        verification = { ok: true, info: testRes.info };
+      } else {
+        const testRes = await testElevenLabsConnection(apiKey);
+        if (!testRes.ok) {
+          res.status(testRes.status).json({
+            code: testRes.code,
+            error: testRes.error,
+            verified: false,
+          });
+          return;
+        }
+        verification = { ok: true, subscription: testRes.subscription };
+      }
+    }
+
+    try {
+      const status = credentialVault.setSecret(scopeKey, provider, apiKey);
+      if (body?.skipTest !== true) {
+        credentialVault.recordVerification(scopeKey, provider, true);
+      }
+
+      if (provider === 'elevenlabs' && typeof body?.voiceId === 'string' && body.voiceId.trim()) {
+        updateUserAiPreferences(scopeKey, { elevenLabsVoiceId: body.voiceId.trim() });
+      }
+
+      res.json({
+        ok: true,
+        status: credentialVault.getStatus(scopeKey, provider),
+        verification,
+        preferences: getUserAiPreferences(scopeKey),
+      });
+    } catch (err) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: err instanceof Error ? err.message : 'Unable to save credential.',
+      });
+    }
+  });
+
+  app.delete('/api/credentials/:provider', optionalAuth, (req: AuthRequest, res) => {
+    const provider = String(req.params.provider ?? '').trim().toLowerCase();
+    if (!isCredentialProviderId(provider)) {
+      res.status(400).json({ code: 'INVALID_PROVIDER', error: 'Unsupported provider.' });
+      return;
+    }
+    const scopeKey = getScopeFromReq(req);
+    const removed = credentialVault.removeSecret(scopeKey, provider);
+    res.json({
+      ok: true,
+      removed,
+      status: credentialVault.getStatus(scopeKey, provider),
+    });
+  });
+
+  app.post('/api/credentials/:provider/test', optionalAuth, async (req: AuthRequest, res) => {
+    const provider = String(req.params.provider ?? '').trim().toLowerCase();
+    if (!isCredentialProviderId(provider)) {
+      res.status(400).json({ code: 'INVALID_PROVIDER', error: 'Unsupported provider.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | undefined;
+    const scopeKey = getScopeFromReq(req);
+    const suppliedKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : '';
+    const keyToTest = suppliedKey || credentialVault.getSecret(scopeKey, provider);
+
+    if (!keyToTest) {
+      res.status(503).json({
+        code: 'MISSING_API_KEY',
+        error: `No ${provider} API key is configured.`,
+      });
+      return;
+    }
+
+    if (provider === 'openrouter') {
+      const testRes = await testOpenRouterConnection(keyToTest);
+      if (!suppliedKey) {
+        credentialVault.recordVerification(
+          scopeKey,
+          'openrouter',
+          testRes.ok,
+          testRes.ok ? null : testRes.error.message,
+        );
+      }
+      if (!testRes.ok) {
+        res.status(testRes.error.status).json({
+          code: testRes.error.code,
+          error: testRes.error.message,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        provider: 'openrouter',
+        info: testRes.info,
+        status: credentialVault.getStatus(scopeKey, 'openrouter'),
+      });
+      return;
+    }
+
+    const testRes = await testElevenLabsConnection(keyToTest);
+    if (!suppliedKey) {
+      credentialVault.recordVerification(
+        scopeKey,
+        'elevenlabs',
+        testRes.ok,
+        testRes.ok ? null : testRes.error,
+      );
+    }
+    if (!testRes.ok) {
+      res.status(testRes.status).json({
+        code: testRes.code,
+        error: testRes.error,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      provider: 'elevenlabs',
+      subscription: testRes.subscription,
+      status: credentialVault.getStatus(scopeKey, 'elevenlabs'),
+    });
+  });
+
+  // --- Non-secret AI Model & Voice Preferences ---
+  app.get('/api/preferences', optionalAuth, (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    res.json({
+      ok: true,
+      preferences: getUserAiPreferences(scopeKey),
+      taskCategories: TASK_CATEGORIES,
+    });
+  });
+
+  app.put('/api/preferences', optionalAuth, (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Expected JSON object.' });
+      return;
+    }
+    try {
+      const updated = updateUserAiPreferences(scopeKey, {
+        primaryModel: typeof body.primaryModel === 'string' ? body.primaryModel : undefined,
+        fallbackModel: typeof body.fallbackModel === 'string' ? body.fallbackModel : undefined,
+        taskModels:
+          body.taskModels && typeof body.taskModels === 'object'
+            ? (body.taskModels as Record<string, string>)
+            : undefined,
+        elevenLabsVoiceId:
+          typeof body.elevenLabsVoiceId === 'string' ? body.elevenLabsVoiceId : undefined,
+        elevenLabsModelId:
+          typeof body.elevenLabsModelId === 'string' ? body.elevenLabsModelId : undefined,
+      });
+      res.json({ ok: true, preferences: updated });
+    } catch (err) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: err instanceof Error ? err.message : 'Unable to save preferences.',
+      });
+    }
+  });
+
+  // --- OpenRouter Model Catalog & Usage ---
+  app.get('/api/openrouter/models', async (req, res) => {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const query = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const freeOnly = req.query.free === '1' || req.query.free === 'true';
+
+    const result = await fetchOpenRouterModels(forceRefresh);
+    if (!result.ok) {
+      res.status(502).json({ code: 'UPSTREAM_ERROR', error: result.error });
+      return;
+    }
+
+    let models = result.models;
+    if (freeOnly) {
+      models = models.filter((m) => m.isFree);
+    }
+    if (query) {
+      models = models.filter(
+        (m) =>
+          m.id.toLowerCase().includes(query) ||
+          m.name.toLowerCase().includes(query) ||
+          m.description.toLowerCase().includes(query),
+      );
+    }
+
+    res.json({
+      ok: true,
+      cached: result.cached,
+      total: result.models.length,
+      models: models.slice(0, 250),
+    });
+  });
+
+  app.get('/api/openrouter/usage', optionalAuth, async (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const apiKey = credentialVault.getSecret(scopeKey, 'openrouter');
+    const session = getSessionUsageStats();
+    if (!apiKey) {
+      res.json({ ok: true, configured: false, account: null, session });
+      return;
+    }
+    const check = await testOpenRouterConnection(apiKey);
+    if (!check.ok) {
+      res.json({
+        ok: true,
+        configured: true,
+        account: null,
+        error: check.error.message,
+        session,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      configured: true,
+      account: check.info,
+      session,
+    });
+  });
+
+  // --- ElevenLabs Voice Library, Usage & TTS ---
+  app.get('/api/voice/elevenlabs/voices', optionalAuth, async (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const apiKey = credentialVault.getSecret(scopeKey, 'elevenlabs');
+    const prefs = getUserAiPreferences(scopeKey);
+    const result = await listElevenLabsVoices(apiKey, prefs.elevenLabsVoiceId);
+    if (!result.ok) {
+      res.status(result.status).json({ code: result.code, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      voices: result.voices,
+      defaultVoiceId: result.defaultVoiceId,
+    });
+  });
+
+  app.get('/api/voice/elevenlabs/usage', optionalAuth, async (req: AuthRequest, res) => {
+    const scopeKey = getScopeFromReq(req);
+    const apiKey = credentialVault.getSecret(scopeKey, 'elevenlabs');
+    if (!apiKey) {
+      res.json({ ok: true, configured: false, subscription: null });
+      return;
+    }
+    const result = await testElevenLabsConnection(apiKey);
+    if (!result.ok) {
+      res.json({ ok: true, configured: true, subscription: null, error: result.error });
+      return;
+    }
+    res.json({ ok: true, configured: true, subscription: result.subscription });
+  });
+
+  app.post('/api/voice/tts', optionalAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body.text !== 'string') {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'text string is required.' });
+      return;
+    }
+
+    const scopeKey = getScopeFromReq(req);
+    const apiKey = credentialVault.getSecret(scopeKey, 'elevenlabs');
+    const prefs = getUserAiPreferences(scopeKey);
+
+    const result = await synthesizeElevenLabsSpeech({
+      apiKey,
+      text: body.text,
+      voiceId: typeof body.voiceId === 'string' ? body.voiceId : undefined,
+      defaultVoiceId: prefs.elevenLabsVoiceId,
+      modelId: prefs.elevenLabsModelId,
+      emotion: typeof body.emotion === 'string' ? (body.emotion as EmotionKey) : undefined,
+      speed: typeof body.speed === 'number' ? body.speed : undefined,
+      stability: typeof body.stability === 'number' ? body.stability : undefined,
+      similarityBoost:
+        typeof body.similarityBoost === 'number' ? body.similarityBoost : undefined,
+      style: typeof body.style === 'number' ? body.style : undefined,
+    });
+
+    if (!result.ok) {
+      res.status(result.status).json({ code: result.code, error: result.error });
+      return;
+    }
+
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(Buffer.from(result.audio));
+  });
+
+  // --- Authenticated Memory Settings ---
+  app.get('/api/memories/settings', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      res.json({
+        autoMemoryExtraction: user.autoMemoryExtraction,
+        emotionalMemoryEnabled: user.emotionalMemoryEnabled,
+        retentionDaysShortTerm: user.retentionDaysShortTerm,
+      });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to load memory settings.';
+      res.status(500).json({ code: 'MEMORY_DB_ERROR', error: message });
+    }
+  });
+
+  app.patch('/api/memories/settings', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Settings payload required.' });
+      return;
+    }
+
+    const patch: {
+      autoMemoryExtraction?: boolean;
+      emotionalMemoryEnabled?: boolean;
+      retentionDaysShortTerm?: number;
+    } = {};
+    if (typeof body.autoMemoryExtraction === 'boolean') {
+      patch.autoMemoryExtraction = body.autoMemoryExtraction;
+    }
+    if (typeof body.emotionalMemoryEnabled === 'boolean') {
+      patch.emotionalMemoryEnabled = body.emotionalMemoryEnabled;
+    }
+    if (typeof body.retentionDaysShortTerm === 'number' && Number.isFinite(body.retentionDaysShortTerm)) {
+      patch.retentionDaysShortTerm = body.retentionDaysShortTerm;
+    }
+
+    if (Object.keys(patch).length === 0) {
+      res.status(400).json({
+        code: 'INVALID_REQUEST',
+        error: 'At least one memory setting field is required.',
+      });
+      return;
+    }
+
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const updated = await updateUserMemoryPreferences(user.id, patch);
+      res.json({
+        autoMemoryExtraction: updated?.autoMemoryExtraction ?? user.autoMemoryExtraction,
+        emotionalMemoryEnabled: updated?.emotionalMemoryEnabled ?? user.emotionalMemoryEnabled,
+        retentionDaysShortTerm: updated?.retentionDaysShortTerm ?? user.retentionDaysShortTerm,
+      });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to update memory settings.';
+      res.status(500).json({ code: 'MEMORY_DB_ERROR', error: message });
+    }
+  });
+
+  const handleMemoryError = (res: express.Response, error: unknown, fallback: string) => {
+    const message = error instanceof Error ? error.message : fallback;
+    if (message.startsWith('SECRET_BLOCKED:')) {
+      res.status(400).json({ code: 'SECRET_BLOCKED', error: message.replace(/^SECRET_BLOCKED:\s*/, '') });
+      return;
+    }
+    res.status(500).json({ code: 'MEMORY_DB_ERROR', error: message });
+  };
+
+  // --- Full Memory Management Centre Snapshot ---
+  app.get('/api/memory-centre', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const snapshot = await getMemoryCentreSnapshot(user.id);
+      res.json(snapshot);
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to load Memory Management Centre.');
+    }
+  });
+
+  app.get('/api/memories/versions', requireAuth, async (req: AuthRequest, res) => {
+    const table = typeof req.query.table === 'string' ? req.query.table.trim() : '';
+    const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    if (!table || !id) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'table and id are required.' });
+      return;
+    }
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const versions = await getMemoryVersionsForUser(user.id, table, id);
+      res.json({ versions });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to load memory versions.');
+    }
+  });
+
+  app.post('/api/memories/conflicts/resolve', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const currentId = typeof body?.currentId === 'string' ? body.currentId.trim() : '';
+    const conflictingId = typeof body?.conflictingId === 'string' ? body.conflictingId.trim() : '';
+    const action = body?.action;
+    if (
+      !currentId ||
+      !conflictingId ||
+      (action !== 'keep_new' && action !== 'keep_existing' && action !== 'merge')
+    ) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Valid conflict resolution fields required.' });
+      return;
+    }
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const result = await resolvePersonalMemoryConflict(user.id, {
+        currentId,
+        conflictingId,
+        action,
+        mergedContent: typeof body?.mergedContent === 'string' ? body.mergedContent : undefined,
+      });
+      if (!result.ok) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Conflicting memories not found.' });
+        return;
+      }
+      res.json(result);
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to resolve conflict.');
+    }
+  });
+
+  app.post('/api/memories/feedback', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const memoryTable = typeof body?.memoryTable === 'string' ? body.memoryTable.trim() : '';
+    const memoryId = typeof body?.memoryId === 'string' ? body.memoryId.trim() : '';
+    const feedbackType = body?.feedbackType;
+    if (
+      !memoryTable ||
+      !memoryId ||
+      !['helpful', 'unhelpful', 'outdated', 'incorrect'].includes(String(feedbackType))
+    ) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Invalid feedback payload.' });
+      return;
+    }
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      await recordMemoryFeedback({
+        userId: user.id,
+        memoryTable,
+        memoryId,
+        feedbackType: feedbackType as 'helpful' | 'unhelpful' | 'outdated' | 'incorrect',
+        comment: typeof body?.comment === 'string' ? body.comment : undefined,
+      });
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to record feedback.');
+    }
+  });
+
+  app.post('/api/memories/migrate-legacy', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const result = await migrateLegacyMemoriesForUser(user.id);
+      res.json(result);
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to migrate legacy memories.');
+    }
+  });
+
+  app.get('/api/memories/export', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const backup = await exportUserMemoriesJson(user.id);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="jarvis-memory-backup.json"');
+      res.json(backup);
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to export memories.');
+    }
+  });
+
+  app.post('/api/memories/import', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const result = await importUserMemoriesJson(user.id, req.body);
+      res.json(result);
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to import backup.');
+    }
+  });
+
+  app.delete('/api/memories/category/:category', requireAuth, async (req: AuthRequest, res) => {
+    const category = String(req.params.category ?? '').trim();
+    if (!category) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Category is required.' });
+      return;
+    }
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const deletedCount = await deleteCategoryMemoriesForUser(user.id, category);
+      res.json({ ok: true, deletedCount });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to delete category.');
+    }
+  });
+
+  // --- Personal Memories CRUD ---
+  app.post('/api/personal-memories', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const title = typeof body?.title === 'string' ? body.title.trim() : '';
+    const content = typeof body?.content === 'string' ? body.content.trim() : '';
+    if (!title || !content) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Title and content are required.' });
+      return;
+    }
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const memory = await createPersonalMemory(user.id, {
+        title,
+        content,
+        categorySlug: typeof body?.categorySlug === 'string' ? body.categorySlug : 'personal',
+        memoryKind: typeof body?.memoryKind === 'string' ? (body.memoryKind as 'fact' | 'goal' | 'workflow' | 'instruction' | 'detail') : 'fact',
+        isSensitive: body?.isSensitive === true,
+        userApproved: true,
+        importance: typeof body?.importance === 'number' ? body.importance : 0.75,
+        sourceType: 'explicit',
+        sourceLabel: typeof body?.sourceLabel === 'string' ? body.sourceLabel : 'Manual entry',
+      });
+      res.status(201).json({ memory });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to save personal memory.');
+    }
+  });
+
+  app.put('/api/personal-memories/:id', requireAuth, async (req: AuthRequest, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const body = req.body as Record<string, unknown> | undefined;
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const updated = await updatePersonalMemory(user.id, id, {
+        title: typeof body?.title === 'string' ? body.title : undefined,
+        content: typeof body?.content === 'string' ? body.content : undefined,
+        categorySlug: typeof body?.categorySlug === 'string' ? body.categorySlug : undefined,
+        importance: typeof body?.importance === 'number' ? body.importance : undefined,
+        sourceLabel: 'Edited note',
+        changeReason: 'user_edit',
+        changedBy: 'user',
+      });
+      if (!updated) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Memory not found.' });
+        return;
+      }
+      res.json({ memory: updated });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to update personal memory.');
+    }
+  });
+
+  app.delete('/api/personal-memories/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const ok = await deletePersonalMemory(user.id, String(req.params.id ?? '').trim());
+      if (!ok) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Memory not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to delete personal memory.');
+    }
+  });
+
+  // --- Knowledge Memories CRUD ---
+  app.post('/api/knowledge-memories', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const title = typeof body?.title === 'string' ? body.title.trim() : '';
+    const content = typeof body?.content === 'string' ? body.content.trim() : '';
+    if (!title || !content) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Title and content are required.' });
+      return;
+    }
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const memory = await createKnowledgeMemory(user.id, {
+        title,
+        content,
+        categorySlug: typeof body?.categorySlug === 'string' ? body.categorySlug : 'reference',
+        knowledgeType: typeof body?.knowledgeType === 'string' ? (body.knowledgeType as 'note' | 'research' | 'explanation' | 'reference' | 'concept' | 'summary') : 'note',
+        sourceReference: typeof body?.sourceReference === 'string' ? body.sourceReference : null,
+        summary: typeof body?.summary === 'string' ? body.summary : null,
+        importance: typeof body?.importance === 'number' ? body.importance : 0.75,
+        sourceType: 'explicit',
+        sourceLabel: 'Knowledge note',
+      });
+      res.status(201).json({ memory });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to save knowledge note.');
+    }
+  });
+
+  app.put('/api/knowledge-memories/:id', requireAuth, async (req: AuthRequest, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const body = req.body as Record<string, unknown> | undefined;
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const updated = await updateKnowledgeMemory(user.id, id, {
+        title: typeof body?.title === 'string' ? body.title : undefined,
+        content: typeof body?.content === 'string' ? body.content : undefined,
+        summary: typeof body?.summary === 'string' ? body.summary : undefined,
+        sourceReference: typeof body?.sourceReference === 'string' ? body.sourceReference : undefined,
+        importance: typeof body?.importance === 'number' ? body.importance : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Knowledge note not found.' });
+        return;
+      }
+      res.json({ memory: updated });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to update knowledge note.');
+    }
+  });
+
+  app.delete('/api/knowledge-memories/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const ok = await deleteKnowledgeMemory(user.id, String(req.params.id ?? '').trim());
+      if (!ok) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Knowledge note not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to delete knowledge note.');
+    }
+  });
+
+  // --- Structured User Preferences Memory CRUD ---
+  app.post('/api/preferences-memory', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const label = typeof body?.label === 'string' ? body.label.trim() : '';
+    const value = typeof body?.value === 'string' ? body.value.trim() : '';
+    if (!label || !value) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Label and value are required.' });
+      return;
+    }
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const preference = await upsertUserPreference(user.id, {
+        preferenceKey: typeof body?.preferenceKey === 'string' ? body.preferenceKey : undefined,
+        category: typeof body?.category === 'string' ? (body.category as 'communication' | 'learning' | 'emotional' | 'workflow' | 'general') : 'communication',
+        label,
+        value,
+        rationale: typeof body?.rationale === 'string' ? body.rationale : null,
+        importance: typeof body?.importance === 'number' ? body.importance : 0.85,
+        sourceType: 'explicit',
+        sourceLabel: 'User preference',
+        userApproved: true,
+      });
+      res.status(201).json({ preference });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to save preference.');
+    }
+  });
+
+  app.delete('/api/preferences-memory/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const ok = await deleteUserPreference(user.id, String(req.params.id ?? '').trim());
+      if (!ok) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Preference not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to delete preference.');
+    }
+  });
+
+  // --- Independent Projects & Continuity CRUD ---
+  app.get('/api/projects', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const projects = await listProjectsForUser(user.id);
+      res.json({ projects });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to load projects.');
+    }
+  });
+
+  app.post('/api/projects', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const name = typeof body?.name === 'string' ? body.name.trim() : '';
+    if (!name) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Project name is required.' });
+      return;
+    }
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const project = await createProject(user.id, {
+        name,
+        purpose: typeof body?.purpose === 'string' ? body.purpose : '',
+        requirements: typeof body?.requirements === 'string' ? body.requirements : '',
+        goals: typeof body?.goals === 'string' ? body.goals : '',
+        decisions: typeof body?.decisions === 'string' ? body.decisions : '',
+        problems: typeof body?.problems === 'string' ? body.problems : '',
+        previousAttempts: typeof body?.previousAttempts === 'string' ? body.previousAttempts : '',
+        currentProgress: typeof body?.currentProgress === 'string' ? body.currentProgress : '',
+        nextSteps: typeof body?.nextSteps === 'string' ? body.nextSteps : '',
+        filesResources: Array.isArray(body?.filesResources) ? (body.filesResources as string[]) : [],
+      });
+      res.status(201).json({ project });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to create project.');
+    }
+  });
+
+  app.put('/api/projects/:id', requireAuth, async (req: AuthRequest, res) => {
+    const projectId = String(req.params.id ?? '').trim();
+    const body = req.body as Record<string, unknown> | undefined;
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const project = await updateProject(user.id, projectId, {
+        name: typeof body?.name === 'string' ? body.name : undefined,
+        purpose: typeof body?.purpose === 'string' ? body.purpose : undefined,
+        requirements: typeof body?.requirements === 'string' ? body.requirements : undefined,
+        goals: typeof body?.goals === 'string' ? body.goals : undefined,
+        decisions: typeof body?.decisions === 'string' ? body.decisions : undefined,
+        problems: typeof body?.problems === 'string' ? body.problems : undefined,
+        previousAttempts: typeof body?.previousAttempts === 'string' ? body.previousAttempts : undefined,
+        currentProgress: typeof body?.currentProgress === 'string' ? body.currentProgress : undefined,
+        nextSteps: typeof body?.nextSteps === 'string' ? body.nextSteps : undefined,
+        status: typeof body?.status === 'string' ? (body.status as 'active' | 'paused' | 'completed' | 'archived') : undefined,
+        changeReason: 'user_update',
+        changedBy: 'user',
+      });
+      if (!project) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Project not found.' });
+        return;
+      }
+      res.json({ project });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to update project.');
+    }
+  });
+
+  app.delete('/api/projects/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const ok = await deleteProject(user.id, String(req.params.id ?? '').trim());
+      if (!ok) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Project not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to delete project.');
+    }
+  });
+
+  app.post('/api/projects/:id/tasks', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const title = typeof body?.title === 'string' ? body.title.trim() : '';
+    if (!title) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Task title is required.' });
+      return;
+    }
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const task = await addProjectTask(user.id, String(req.params.id ?? '').trim(), {
+        title,
+        priority: typeof body?.priority === 'string' ? (body.priority as 'low' | 'medium' | 'high') : 'medium',
+        notes: typeof body?.notes === 'string' ? body.notes : '',
+      });
+      if (!task) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Project not found.' });
+        return;
+      }
+      res.status(201).json({ task });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to add task.');
+    }
+  });
+
+  app.patch('/api/projects/:id/tasks/:taskId', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const task = await updateProjectTask(
+        user.id,
+        String(req.params.id ?? '').trim(),
+        String(req.params.taskId ?? '').trim(),
+        {
+          title: typeof body?.title === 'string' ? body.title : undefined,
+          status: typeof body?.status === 'string' ? (body.status as 'pending' | 'in_progress' | 'completed') : undefined,
+          priority: typeof body?.priority === 'string' ? (body.priority as 'low' | 'medium' | 'high') : undefined,
+          notes: typeof body?.notes === 'string' ? body.notes : undefined,
+        },
+      );
+      if (!task) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Task not found.' });
+        return;
+      }
+      res.json({ task });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to update task.');
+    }
+  });
+
+  app.delete('/api/projects/:id/tasks/:taskId', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const ok = await deleteProjectTask(
+        user.id,
+        String(req.params.id ?? '').trim(),
+        String(req.params.taskId ?? '').trim(),
+      );
+      if (!ok) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Task not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to delete task.');
+    }
+  });
+
+  app.post('/api/projects/:id/memories', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const title = typeof body?.title === 'string' ? body.title.trim() : '';
+    const content = typeof body?.content === 'string' ? body.content.trim() : '';
+    if (!title || !content) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Title and content are required.' });
+      return;
+    }
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const memory = await addProjectMemoryNote(user.id, String(req.params.id ?? '').trim(), {
+        title,
+        content,
+        memoryType: typeof body?.memoryType === 'string' ? (body.memoryType as 'decision' | 'requirement' | 'problem' | 'attempt' | 'progress' | 'note') : 'note',
+        sourceType: 'explicit',
+        sourceLabel: 'Project note',
+      });
+      if (!memory) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Project not found.' });
+        return;
+      }
+      res.status(201).json({ memory });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to save project memory.');
+    }
+  });
+
+  app.delete('/api/projects/:id/memories/:memId', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const ok = await deleteProjectMemoryNote(
+        user.id,
+        String(req.params.id ?? '').trim(),
+        String(req.params.memId ?? '').trim(),
+      );
+      if (!ok) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Project memory not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to delete project memory.');
+    }
+  });
+
+  // --- Emotional Intelligence Memory Controls ---
+  app.delete('/api/emotional-memories/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const ok = await deleteEmotionalContextMemory(user.id, String(req.params.id ?? '').trim());
+      if (!ok) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Emotional cue not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to delete emotional cue.');
+    }
+  });
+
+  app.delete('/api/emotional-memories', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const deletedCount = await clearEmotionalMemoriesForUser(user.id);
+      res.json({ ok: true, deletedCount });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to clear emotional memory.');
+    }
+  });
+
+  app.patch('/api/emotional-patterns/:id', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const pattern = await updateEmotionalPattern(user.id, String(req.params.id ?? '').trim(), {
+        userApproved: typeof body?.userApproved === 'boolean' ? body.userApproved : undefined,
+        dismissed: typeof body?.dismissed === 'boolean' ? body.dismissed : undefined,
+        preferredResponseStyle:
+          typeof body?.preferredResponseStyle === 'string'
+            ? body.preferredResponseStyle
+            : undefined,
+      });
+      if (!pattern) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Interaction pattern not found.' });
+        return;
+      }
+      res.json({ pattern });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to update interaction pattern.');
+    }
+  });
+
+  app.delete('/api/emotional-patterns/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const ok = await deleteEmotionalPattern(user.id, String(req.params.id ?? '').trim());
+      if (!ok) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Interaction pattern not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to delete interaction pattern.');
+    }
+  });
+
+  app.delete('/api/conversations/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const ok = await deleteConversationForUser(user.id, String(req.params.id ?? '').trim());
+      if (!ok) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Conversation not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      handleMemoryError(res, error, 'Failed to delete conversation.');
+    }
+  });
+
+  // --- Authenticated Memory CRUD ---
+  app.get('/api/memories', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const rawCategory =
+        typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : '';
+      const category =
+        rawCategory && ALLOWED_MEMORY_CATEGORIES.includes(rawCategory as MemoryCategory)
+          ? (rawCategory as MemoryCategory)
+          : undefined;
+      const query = typeof req.query.q === 'string' ? req.query.q : '';
+
+      const rows = await listMemoriesForUser(user.id, { category, query });
+      res.json({
+        memories: rows.map(stripInternalMemoryFields),
+        autoMemoryExtraction: user.autoMemoryExtraction,
+      });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to load memories.';
+      res.status(500).json({ code: 'MEMORY_DB_ERROR', error: message });
+    }
+  });
+
+  app.post('/api/memories', requireAuth, async (req: AuthRequest, res) => {
+    const validated = validateMemoryInput(req.body, { defaultSourceLabel: 'Manual entry' });
+    if (!validated.ok) {
+      res.status(400).json({ code: validated.code, error: validated.error });
+      return;
+    }
+    if (validated.requiresSensitiveConfirmation) {
+      res.status(409).json({
+        code: 'SENSITIVE_CONFIRMATION_REQUIRED',
+        error:
+          'This note appears to contain sensitive personal details. Please confirm before saving it to long-term memory.',
+      });
+      return;
+    }
+
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const created = await createMemoryForUser(user.id, validated.value);
+      res.status(201).json({ memory: stripInternalMemoryFields(created) });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to save memory.';
+      res.status(500).json({ code: 'MEMORY_DB_ERROR', error: message });
+    }
+  });
+
+  app.put('/api/memories/:id', requireAuth, async (req: AuthRequest, res) => {
+    const memoryId = String(req.params.id ?? '').trim();
+    if (!memoryId) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Memory ID is required.' });
+      return;
+    }
+
+    const validated = validateMemoryInput(req.body, { defaultSourceLabel: 'Edited note' });
+    if (!validated.ok) {
+      res.status(400).json({ code: validated.code, error: validated.error });
+      return;
+    }
+    if (validated.requiresSensitiveConfirmation) {
+      res.status(409).json({
+        code: 'SENSITIVE_CONFIRMATION_REQUIRED',
+        error:
+          'This update appears to contain sensitive personal details. Please confirm before saving it.',
+      });
+      return;
+    }
+
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const updated = await updateMemoryForUser(user.id, memoryId, validated.value);
+      if (!updated) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Memory not found.' });
+        return;
+      }
+      res.json({ memory: stripInternalMemoryFields(updated) });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to update memory.';
+      res.status(500).json({ code: 'MEMORY_DB_ERROR', error: message });
+    }
+  });
+
+  app.delete('/api/memories/:id', requireAuth, async (req: AuthRequest, res) => {
+    const memoryId = String(req.params.id ?? '').trim();
+    if (!memoryId) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: 'Memory ID is required.' });
+      return;
+    }
+
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const removed = await deleteMemoryForUser(user.id, memoryId);
+      if (!removed) {
+        res.status(404).json({ code: 'NOT_FOUND', error: 'Memory not found.' });
+        return;
+      }
+      res.json({ ok: true, id: memoryId });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to delete memory.';
+      res.status(500).json({ code: 'MEMORY_DB_ERROR', error: message });
+    }
+  });
+
+  app.delete('/api/memories', requireAuth, async (req: AuthRequest, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || body.confirmClear !== true) {
+      res.status(400).json({
+        code: 'CONFIRMATION_REQUIRED',
+        error: 'Explicit confirmation is required to clear all memories.',
+      });
+      return;
+    }
+
+    try {
+      const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? '');
+      const clearedLegacy = await clearMemoriesForUser(user.id);
+      const clearedAll = await clearAllMemoryTablesForUser(user.id);
+      res.json({ ok: true, clearedCount: clearedLegacy + clearedAll });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Failed to clear memories.';
+      res.status(500).json({ code: 'MEMORY_DB_ERROR', error: message });
+    }
+  });
+
+  // --- Central JARVIS Orchestrator Chat (JSON) ---
+  app.post('/api/chat', optionalAuth, async (req: AuthRequest, res) => {
+    const validated = validateChatRequest(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: validated.error });
+      return;
+    }
+
+    const rawConvId =
+      typeof (req.body as Record<string, unknown>)?.conversationId === 'string'
+        ? String((req.body as Record<string, unknown>).conversationId).trim()
+        : null;
+    const rawLang =
+      typeof (req.body as Record<string, unknown>)?.language === 'string'
+        ? String((req.body as Record<string, unknown>).language).trim()
+        : undefined;
+
+    const result = await orchestrateJarvisTurn({
+      scopeKey: getScopeFromReq(req),
+      user: req.user ? { uid: req.user.uid, email: req.user.email } : null,
+      conversationId: rawConvId,
+      prompt: validated.value.prompt,
+      history: validated.value.history,
+      currentEmotion: validated.value.currentEmotion,
+      viaVoice: validated.value.viaVoice,
+      language: rawLang,
+      stream: false,
+    });
+
+    if (!result.ok) {
+      res.status(result.status).json({ code: result.code, error: result.error });
+      return;
+    }
+
+    res.json({
+      text: result.text,
+      conversationId: result.conversationId,
+      suggestedEmotion: result.suggestedEmotion,
+      emotionAnalysis: result.emotionAnalysis,
+      source: result.source,
+      model: result.model,
+      task: result.task,
+      agent: result.agent,
+      usedFallback: result.usedFallback,
+      usage: result.usage,
+      memoriesUsed: result.memoriesUsed,
+      memoriesSaved: result.memoriesSaved,
+      pendingSensitiveMemories: result.pendingSensitiveMemories,
+      projectResumed: result.projectResumed ?? null,
+      conflictsDetected: result.conflictsDetected ?? 0,
+      memoryStatus: result.memoryStatus,
+    });
+  });
+
+  // --- Central JARVIS Orchestrator Chat (Real SSE Streaming) ---
+  app.post('/api/chat/stream', optionalAuth, async (req: AuthRequest, res) => {
+    const validated = validateChatRequest(req.body);
+    if (!validated.ok) {
+      res.status(400).json({ code: 'INVALID_REQUEST', error: validated.error });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    const writeEvent = (event: string, data: unknown) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const rawConvId =
+      typeof (req.body as Record<string, unknown>)?.conversationId === 'string'
+        ? String((req.body as Record<string, unknown>).conversationId).trim()
+        : null;
+    const rawLang =
+      typeof (req.body as Record<string, unknown>)?.language === 'string'
+        ? String((req.body as Record<string, unknown>).language).trim()
+        : undefined;
+
+    const result = await orchestrateJarvisTurn({
+      scopeKey: getScopeFromReq(req),
+      user: req.user ? { uid: req.user.uid, email: req.user.email } : null,
+      conversationId: rawConvId,
+      prompt: validated.value.prompt,
+      history: validated.value.history,
+      currentEmotion: validated.value.currentEmotion,
+      viaVoice: validated.value.viaVoice,
+      language: rawLang,
+      stream: true,
+      signal: abortController.signal,
+      onMeta: (meta) => writeEvent('meta', meta),
+      onDelta: (delta) => writeEvent('delta', { delta }),
+    });
+
+    if (!result.ok) {
+      writeEvent('error', { code: result.code, error: result.error, status: result.status });
+      res.end();
+      return;
+    }
+
+    writeEvent('done', {
+      text: result.text,
+      conversationId: result.conversationId,
+      suggestedEmotion: result.suggestedEmotion,
+      emotionAnalysis: result.emotionAnalysis,
+      source: result.source,
+      model: result.model,
+      task: result.task,
+      agent: result.agent,
+      usedFallback: result.usedFallback,
+      usage: result.usage,
+      memoriesUsed: result.memoriesUsed,
+      memoriesSaved: result.memoriesSaved,
+      pendingSensitiveMemories: result.pendingSensitiveMemories,
+      projectResumed: result.projectResumed ?? null,
+      conflictsDetected: result.conflictsDetected ?? 0,
+      memoryStatus: result.memoryStatus,
+    });
+    res.end();
+  });
+
+  // Structured JSON for malformed JSON bodies
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (req.path.startsWith('/api/') && err instanceof SyntaxError) {
+        res.status(400).json({
+          code: 'INVALID_REQUEST',
+          error: 'Malformed JSON request body.',
+        });
+        return;
+      }
+      next(err);
+    },
+  );
+
+  // Unknown API routes return JSON 404
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ code: 'NOT_FOUND', error: 'API route not found.' });
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(__dirname, 'dist');
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`JARVIS server listening on http://localhost:${PORT} (OpenRouter-powered)`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

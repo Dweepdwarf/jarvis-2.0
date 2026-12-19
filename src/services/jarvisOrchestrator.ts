@@ -1,0 +1,836 @@
+import {
+  buildEmotionSystemInstruction,
+  detectEmotionSwitchCommand,
+  getEmotionProfile,
+  resolveEmotionTransition,
+} from '../controllers/EmotionController.ts';
+import { getOrCreateUser } from '../db/memories.ts';
+import {
+  addProjectMemoryNote,
+  addProjectTask,
+  createKnowledgeMemory,
+  createPersonalMemory,
+  createProject,
+  getMemoryCentreSnapshot,
+  logMemoryRetrievals,
+  observeEmotionalInteractionPattern,
+  recordEmotionalContextMemory,
+  touchProjectAccessed,
+  updateProject,
+  upsertConversationTurn,
+  upsertUserPreference,
+} from '../db/memoryEngine.ts';
+import { parseStructuredModelOutput, type ChatHistoryItem } from './chatHelpers.ts';
+import {
+  credentialVault,
+  getUserAiPreferences,
+  type TaskCategory,
+} from './credentialStore.ts';
+import { extractStructuredIntelligenceWithOpenRouter } from './memoryExtractor.ts';
+import {
+  formatEmotionalMemoryContext,
+  formatMemoriesForPrompt,
+  formatProjectContinuityContext,
+  scoreWeightedMemory,
+  selectMatchingProject,
+} from './memoryHelpers.ts';
+import {
+  buildModelRoutingPlan,
+  classifyPromptTask,
+} from './modelManager.ts';
+import {
+  createOpenRouterCompletion,
+  streamOpenRouterCompletion,
+  type OpenRouterUsageSnapshot,
+} from './openRouterService.ts';
+import type {
+  EmotionAnalysis,
+  EmotionKey,
+  MemoryCategory,
+  MemoryItem,
+  MemoryTableName,
+  PendingSensitiveMemory,
+} from '../types/jarvis.ts';
+
+export type SpecialisedAgentName =
+  | 'JARVIS Core'
+  | 'Research Agent'
+  | 'Coding Agent'
+  | 'Writing Agent'
+  | 'Planning Agent';
+
+function selectAgentForTask(task: TaskCategory): {
+  name: SpecialisedAgentName;
+  instruction: string;
+} {
+  switch (task) {
+    case 'coding':
+      return {
+        name: 'Coding Agent',
+        instruction:
+          'Act as JARVIS’s Coding Specialist: deliver clear, correct, maintainable engineering guidance.',
+      };
+    case 'research':
+      return {
+        name: 'Research Agent',
+        instruction:
+          'Act as JARVIS’s Research Specialist: synthesize clearly, distinguish verified facts from assumptions, and avoid inventing sources.',
+      };
+    case 'creative':
+      return {
+        name: 'Writing Agent',
+        instruction:
+          'Act as JARVIS’s Writing Specialist: match the requested voice cleanly without clichés or fluff.',
+      };
+    case 'agent':
+      return {
+        name: 'Planning Agent',
+        instruction:
+          'Act as JARVIS’s Planning Specialist: organize actionable next steps concisely.',
+      };
+    default:
+      return {
+        name: 'JARVIS Core',
+        instruction: '',
+      };
+  }
+}
+
+function buildJarvisSystemInstruction(options: {
+  agentInstruction: string;
+  emotionInstruction: string;
+  memoryContextBlock: string;
+  jsonOutput: boolean;
+  viaVoice?: boolean;
+}): string {
+  const parts = [
+    'You are JARVIS, a calm, mature, concise, capable personal AI desktop companion powered via OpenRouter.',
+    'Answer clearly, helpfully, and accurately without hype or excessive fluff.',
+    'Keep replies well-structured and appropriately concise for a desktop companion chat interface unless the user asks for depth.',
+    'You understand English, Hindi, and Hindi-English code-switching naturally; reply in the user’s language.',
+    'Be honest about your current capabilities: text chat and reasoning run through OpenRouter using the user’s configured model and API key; browser voice uses local speech recognition paired with ElevenLabs (when configured) or local browser TTS; the 22-state Emotional Intelligence Engine governs tone and the 3D sphere; persistent multi-system memory (short-term, personal, project continuity, knowledge, and optional emotional context) is backed by Google Cloud SQL PostgreSQL when signed in. Background OS wake-word while closed, camera vision, hand gestures, Gmail, WhatsApp, calendar, browser control, and Windows desktop automation are not yet connected.',
+  ];
+
+  if (options.viaVoice) {
+    parts.push(
+      'Voice conversation mode: reply in 1–3 crisp, natural spoken sentences suitable for speech synthesis. Avoid markdown, bullet lists, and filler.',
+    );
+  }
+  if (options.agentInstruction) parts.push(options.agentInstruction);
+  if (options.emotionInstruction) parts.push(options.emotionInstruction);
+  if (options.memoryContextBlock) parts.push(options.memoryContextBlock);
+
+  if (options.jsonOutput) {
+    parts.push(
+      'Respond with JSON containing: "reply" (your conversational answer as plain text, no markdown fences wrapping the JSON), "userEmotion" (the user’s primary detected emotional state — treat it as a tentative cue, never claim certainty), "secondaryEmotions" (up to 3 additional emotions if mixed emotions are present, otherwise []), "jarvisEmotion" (the expressive state JARVIS should adopt for its response and sphere), "confidence" (number 0.0 to 1.0), and "reason" (one concise sentence explaining the emotional reading or transition).',
+    );
+  } else {
+    parts.push('Respond directly with natural plain text suitable for live streaming display.');
+  }
+
+  return parts.join('\n\n');
+}
+
+const SNAPSHOT_CACHE_TTL_MS = 15_000;
+const memorySnapshotCache = new Map<
+  string,
+  {
+    expiresAt: number;
+    userRecord: Awaited<ReturnType<typeof getOrCreateUser>>;
+    snapshot: Awaited<ReturnType<typeof getMemoryCentreSnapshot>>;
+  }
+>();
+
+export function invalidateMemorySnapshotCache(uid?: string): void {
+  if (uid) {
+    memorySnapshotCache.delete(uid);
+  } else {
+    memorySnapshotCache.clear();
+  }
+}
+
+export interface OrchestratorRequest {
+  scopeKey: string;
+  user?: { uid: string; email?: string } | null;
+  conversationId?: string | null;
+  prompt: string;
+  history: ChatHistoryItem[];
+  currentEmotion: EmotionKey;
+  viaVoice?: boolean;
+  language?: string;
+  stream?: boolean;
+  signal?: AbortSignal;
+  onDelta?: (delta: string) => void;
+  onMeta?: (meta: { task: TaskCategory; agent: SpecialisedAgentName; model: string }) => void;
+}
+
+export interface OrchestratorResponse {
+  ok: true;
+  text: string;
+  conversationId?: string | null;
+  suggestedEmotion: EmotionKey;
+  emotionAnalysis: EmotionAnalysis;
+  source: 'openrouter' | 'local';
+  model: string;
+  task: TaskCategory;
+  agent: SpecialisedAgentName;
+  usedFallback: boolean;
+  usage: OpenRouterUsageSnapshot | null;
+  memoriesUsed: Array<{ id: string; title: string; category: MemoryCategory }>;
+  memoriesSaved: MemoryItem[];
+  pendingSensitiveMemories: PendingSensitiveMemory[];
+  projectResumed?: { id: string; name: string; versionNumber: number } | null;
+  conflictsDetected?: number;
+  memoryStatus: 'active' | 'disabled' | 'unauthenticated' | 'error';
+}
+
+export interface OrchestratorError {
+  ok: false;
+  status: number;
+  code: string;
+  error: string;
+}
+
+export async function orchestrateJarvisTurn(
+  req: OrchestratorRequest,
+): Promise<OrchestratorResponse | OrchestratorError> {
+  // Step 1: Instant local handling for direct emotion switch commands
+  const directCommand = detectEmotionSwitchCommand(req.prompt);
+  if (directCommand) {
+    const emotionAnalysis = resolveEmotionTransition({
+      currentEmotion: req.currentEmotion,
+      candidateJarvisEmotion: directCommand.emotion ?? 'neutral',
+      userEmotion: 'neutral',
+      userSecondaryEmotions: [],
+      confidence: directCommand.kind === 'switch' ? 1.0 : 0.7,
+      commandMatch: directCommand,
+    });
+    const targetProfile = getEmotionProfile(emotionAnalysis.jarvisEmotion);
+    const replyText =
+      directCommand.kind === 'auto'
+        ? 'Returned to autonomous emotional intelligence mode. I will adapt expression naturally based on the conversation.'
+        : `Switched to ${targetProfile.label}. ${targetProfile.exampleResponses[0]}`;
+
+    if (req.stream && req.onDelta) {
+      req.onDelta(replyText);
+    }
+
+    return {
+      ok: true,
+      text: replyText,
+      conversationId: req.conversationId ?? null,
+      suggestedEmotion: emotionAnalysis.jarvisEmotion,
+      emotionAnalysis,
+      source: 'local',
+      model: 'emotion-engine',
+      task: 'quick',
+      agent: 'JARVIS Core',
+      usedFallback: false,
+      usage: null,
+      memoriesUsed: [],
+      memoriesSaved: [],
+      pendingSensitiveMemories: [],
+      memoryStatus: req.user ? 'active' : 'unauthenticated',
+    };
+  }
+
+  // Step 2: Retrieve credentials & preferences for this user scope
+  const apiKey = credentialVault.getSecret(req.scopeKey, 'openrouter');
+  if (!apiKey) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'MISSING_API_KEY',
+      error:
+        'No OpenRouter API key is configured yet. Open Settings → API & Integrations (or launch the Setup Wizard) to add your personal API key.',
+    };
+  }
+
+  const prefs = getUserAiPreferences(req.scopeKey);
+  const task = classifyPromptTask(req.prompt, req.viaVoice);
+  const routing = buildModelRoutingPlan(task, prefs);
+  const agent = selectAgentForTask(task);
+
+  req.onMeta?.({ task, agent: agent.name, model: routing.primary });
+
+  // Step 3: Intelligent Multi-System Retrieval from Google Cloud SQL
+  let userRecord: Awaited<ReturnType<typeof getOrCreateUser>> | null = null;
+  let memoryStatus: 'active' | 'disabled' | 'unauthenticated' | 'error' = 'unauthenticated';
+  const memoriesUsed: Array<{ id: string; title: string; category: MemoryCategory }> = [];
+  const contextBlocks: string[] = [];
+  let projectResumed: { id: string; name: string; versionNumber: number } | null = null;
+  let snapshotForExtraction: Awaited<ReturnType<typeof getMemoryCentreSnapshot>> | null = null;
+  const retrievalLogItems: Array<{
+    memoryTable: MemoryTableName;
+    memoryId: string;
+    relevanceScore: number;
+    retrievalReason: string;
+  }> = [];
+
+  const retrievalQuery = [req.prompt, ...req.history.slice(-2).map((h) => h.content)].join(' ');
+
+  if (req.user) {
+    try {
+      const cached = memorySnapshotCache.get(req.user.uid);
+      let snapshot: Awaited<ReturnType<typeof getMemoryCentreSnapshot>>;
+      if (cached && cached.expiresAt > Date.now()) {
+        userRecord = cached.userRecord;
+        snapshot = cached.snapshot;
+      } else {
+        userRecord = await getOrCreateUser(req.user.uid, req.user.email ?? '');
+        snapshot = await getMemoryCentreSnapshot(userRecord.id);
+        memorySnapshotCache.set(req.user.uid, {
+          expiresAt: Date.now() + SNAPSHOT_CACHE_TTL_MS,
+          userRecord,
+          snapshot,
+        });
+      }
+      snapshotForExtraction = snapshot;
+      memoryStatus = userRecord.autoMemoryExtraction ? 'active' : 'disabled';
+
+      // 3A. Project Continuity Engine — check for project match / "continue my project"
+      const matchedProject = selectMatchingProject(snapshot.projects, req.prompt);
+      if (matchedProject) {
+        contextBlocks.push(formatProjectContinuityContext(matchedProject));
+        projectResumed = {
+          id: matchedProject.id,
+          name: matchedProject.name,
+          versionNumber: matchedProject.versionNumber,
+        };
+        memoriesUsed.push({
+          id: matchedProject.id,
+          title: matchedProject.name,
+          category: 'projects',
+        });
+        retrievalLogItems.push({
+          memoryTable: 'projects',
+          memoryId: matchedProject.id,
+          relevanceScore: 10,
+          retrievalReason: 'project_continuity_match',
+        });
+        void touchProjectAccessed(userRecord.id, matchedProject.id).catch(() => {});
+      }
+
+      // 3B. Weighted retrieval across personal_memories, knowledge_memories, and user_preferences
+      type ScoredCandidate = {
+        memoryTable: MemoryTableName;
+        id: string;
+        category: MemoryCategory;
+        title: string;
+        content: string;
+        score: number;
+        updatedAt: string;
+      };
+      const candidates: ScoredCandidate[] = [];
+
+      for (const p of snapshot.personalMemories) {
+        const score = scoreWeightedMemory({
+          title: p.title,
+          content: p.content,
+          category: p.categorySlug === 'tasks' ? 'tasks' : 'personal',
+          importance: p.importance,
+          retrievalCount: p.retrievalCount,
+          updatedAtIso: p.updatedAtIso,
+          query: retrievalQuery,
+        });
+        if (score >= 1.8) {
+          candidates.push({
+            memoryTable: 'personal_memories',
+            id: p.id,
+            category: p.categorySlug === 'tasks' ? 'tasks' : 'personal',
+            title: p.title,
+            content: p.content,
+            score,
+            updatedAt: p.updatedAtIso,
+          });
+        }
+      }
+
+      for (const k of snapshot.knowledgeMemories) {
+        const score = scoreWeightedMemory({
+          title: k.title,
+          content: `${k.summary ?? ''} ${k.content}`,
+          category: 'reference',
+          importance: k.importance,
+          retrievalCount: k.retrievalCount,
+          updatedAtIso: k.updatedAtIso,
+          query: retrievalQuery,
+        });
+        if (score >= 2.0) {
+          candidates.push({
+            memoryTable: 'knowledge_memories',
+            id: k.id,
+            category: 'reference',
+            title: k.title,
+            content: k.summary || k.content.slice(0, 320),
+            score,
+            updatedAt: k.updatedAtIso,
+          });
+        }
+      }
+
+      for (const pref of snapshot.userPreferences) {
+        // High-priority communication preferences gently attach even on shorter queries
+        const rel = scoreWeightedMemory({
+          title: pref.label,
+          content: pref.value,
+          category: 'preferences',
+          importance: pref.importance,
+          retrievalCount: pref.retrievalCount,
+          updatedAtIso: pref.updatedAtIso,
+          query: retrievalQuery,
+        });
+        const baselineBoost = pref.category === 'communication' && pref.userApproved ? 2.2 : 0;
+        const score = Math.max(rel, baselineBoost);
+        if (score >= 2.0) {
+          candidates.push({
+            memoryTable: 'user_preferences',
+            id: pref.id,
+            category: 'preferences',
+            title: pref.label,
+            content: pref.value,
+            score,
+            updatedAt: pref.updatedAtIso,
+          });
+        }
+      }
+
+      const topSelected = candidates.sort((a, b) => b.score - a.score).slice(0, 6);
+      if (topSelected.length > 0) {
+        contextBlocks.push(
+          formatMemoriesForPrompt(
+            topSelected.map((c) => ({
+              id: c.id,
+              category: c.category,
+              title: c.title,
+              content: c.content,
+              sourceLabel: '',
+              updatedAt: c.updatedAt,
+            })),
+          ),
+        );
+        for (const item of topSelected) {
+          memoriesUsed.push({ id: item.id, title: item.title, category: item.category });
+          retrievalLogItems.push({
+            memoryTable: item.memoryTable,
+            memoryId: item.id,
+            relevanceScore: item.score,
+            retrievalReason: item.memoryTable === 'user_preferences' ? 'preference_applied' : 'weighted_relevance',
+          });
+        }
+      }
+
+      // 3C. Emotional Intelligence Memory (only when independently enabled!)
+      if (snapshot.settings.emotionalMemoryEnabled) {
+        const emoBlock = formatEmotionalMemoryContext(
+          snapshot.emotionalContextMemories,
+          snapshot.emotionalInteractionPatterns,
+        );
+        if (emoBlock) {
+          contextBlocks.push(emoBlock);
+        }
+      }
+
+      if (retrievalLogItems.length > 0) {
+        void logMemoryRetrievals({
+          userId: userRecord.id,
+          conversationId: req.conversationId ?? null,
+          queryText: req.prompt,
+          items: retrievalLogItems,
+        }).catch(() => {});
+      }
+    } catch {
+      memoryStatus = 'error';
+    }
+  }
+
+  // Step 4: Build prompt with agent framing + emotional intelligence
+  const emotionInstruction = buildEmotionSystemInstruction(req.currentEmotion, null);
+  const isStreaming = Boolean(req.stream && req.onDelta);
+
+  const systemInstruction = buildJarvisSystemInstruction({
+    agentInstruction: agent.instruction,
+    emotionInstruction,
+    memoryContextBlock: contextBlocks.join('\n\n'),
+    jsonOutput: !isStreaming,
+    viaVoice: req.viaVoice,
+  });
+
+  // Cap completion tokens for voice mode so replies stay crisp and low-latency
+  // (leaving room for the structured emotion JSON wrapper when non-streaming)
+  const voiceMaxTokens = req.viaVoice ? (isStreaming ? 220 : 320) : undefined;
+
+  // Step 5: Execute OpenRouter request (streamed or structured JSON)
+  const completion = isStreaming
+    ? await streamOpenRouterCompletion({
+        apiKey,
+        model: routing.primary,
+        fallbackModel: routing.fallback,
+        systemInstruction,
+        prompt: req.prompt,
+        history: req.history,
+        maxTokens: voiceMaxTokens,
+        signal: req.signal,
+        onDelta: req.onDelta!,
+      })
+    : await createOpenRouterCompletion({
+        apiKey,
+        model: routing.primary,
+        fallbackModel: routing.fallback,
+        systemInstruction,
+        prompt: req.prompt,
+        history: req.history,
+        maxTokens: voiceMaxTokens,
+        jsonMode: routing.supportsStructuredOutput,
+      });
+
+  if (!completion.ok) {
+    credentialVault.recordVerification(
+      req.scopeKey,
+      'openrouter',
+      completion.error.code !== 'INVALID_API_KEY',
+      completion.error.message,
+    );
+    return {
+      ok: false,
+      status: completion.error.status,
+      code: completion.error.code,
+      error: completion.error.message,
+    };
+  }
+
+  credentialVault.recordVerification(req.scopeKey, 'openrouter', true);
+
+  // Step 6: Parse reply & resolve 3-signal emotion transition
+  const parsed = isStreaming
+    ? {
+        text: completion.text,
+        suggestedEmotion: req.currentEmotion,
+        userEmotion: 'neutral' as EmotionKey,
+        userSecondaryEmotions: [] as EmotionKey[],
+        confidence: 0.45,
+        reason: 'Live streaming response (tone follows active baseline until analyzed).',
+      }
+    : parseStructuredModelOutput(completion.text);
+
+  if (!parsed.text) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'EMPTY_RESPONSE',
+      error: 'OpenRouter returned an empty response. Please try again.',
+    };
+  }
+
+  const emotionAnalysis = resolveEmotionTransition({
+    currentEmotion: req.currentEmotion,
+    candidateJarvisEmotion: parsed.suggestedEmotion,
+    userEmotion: parsed.userEmotion,
+    userSecondaryEmotions: parsed.userSecondaryEmotions,
+    confidence: parsed.confidence,
+    reason: parsed.reason,
+    commandMatch: null,
+  });
+
+  // Step 7: Save short-term conversation + messages to Cloud SQL
+  let savedConversationId: string | null = req.conversationId ?? null;
+  const userUidForCache = req.user?.uid;
+  const persistConversationTurn = async (): Promise<string | null> => {
+    if (!userRecord) return savedConversationId;
+    try {
+      const id = await upsertConversationTurn({
+        userId: userRecord.id,
+        conversationId: req.conversationId ?? null,
+        retentionDays: userRecord.retentionDaysShortTerm,
+        userMessage: req.prompt,
+        assistantReply: parsed.text,
+        userEmotion: emotionAnalysis.userEmotion,
+        jarvisEmotion: emotionAnalysis.jarvisEmotion,
+        sphereExpression: emotionAnalysis.jarvisEmotion,
+        modelLabel: completion.model,
+        agent: agent.name,
+        task,
+        viaVoice: req.viaVoice,
+        language: req.language,
+      });
+      savedConversationId = id;
+      return id;
+    } catch {
+      // Non-fatal: keep main chat reply intact
+      return savedConversationId;
+    }
+  };
+
+  // Keep the first non-streaming text turn synchronous so the client gets a stable thread ID;
+  // for voice, streaming, and existing threads, persist non-blockingly for instant response times.
+  const shouldAwaitPersist = Boolean(userRecord && !isStreaming && !req.viaVoice && !req.conversationId);
+  const persistPromise = shouldAwaitPersist ? await persistConversationTurn() : null;
+  if (persistPromise) {
+    savedConversationId = persistPromise;
+  }
+
+  // Step 8: Post-turn Intelligent Memory Extraction via OpenRouter
+  const memoriesSaved: MemoryItem[] = [];
+  const pendingSensitiveMemories: PendingSensitiveMemory[] = [];
+  let conflictsDetected = 0;
+
+  const runExtraction = async () => {
+    if (!userRecord || !userRecord.autoMemoryExtraction || !snapshotForExtraction) return;
+
+    const emotionModel = prefs.taskModels.emotion || prefs.primaryModel;
+    const emotionalMemoryEnabled = snapshotForExtraction.settings.emotionalMemoryEnabled;
+    const extracted = await extractStructuredIntelligenceWithOpenRouter({
+      apiKey,
+      userPrompt: req.prompt,
+      assistantReply: parsed.text,
+      existingProjects: snapshotForExtraction.projects.map((p) => p.name),
+      existingTitles: [
+        ...snapshotForExtraction.personalMemories.map((p) => p.title),
+        ...snapshotForExtraction.userPreferences.map((p) => p.label),
+      ],
+      emotionalMemoryEnabled,
+      model: emotionModel,
+      fallbackModel: routing.fallback,
+    });
+
+    // Save personal memories (gate sensitive items for confirmation)
+    for (const item of extracted.personal) {
+      if (item.isSensitive) {
+        pendingSensitiveMemories.push({
+          category: 'personal',
+          title: item.title,
+          content: item.content,
+          reason: 'Contains personal details — confirm before saving.',
+        });
+        continue;
+      }
+      try {
+        const saved = await createPersonalMemory(userRecord.id, {
+          title: item.title,
+          content: item.content,
+          categorySlug: item.categorySlug,
+          memoryKind: item.memoryKind,
+          importance: item.importance,
+          confidence: item.confidence,
+          sourceType: 'auto_extracted',
+          sourceLabel: 'Extracted from chat',
+          inferenceReason: item.inferenceReason,
+          userApproved: true,
+        });
+        if (saved.conflictStatus === 'conflict') conflictsDetected++;
+        memoriesSaved.push({
+          id: saved.id,
+          category: 'personal',
+          title: saved.title,
+          content: saved.content,
+          updatedAt: 'Just now',
+          updatedAtIso: saved.updatedAtIso,
+          sourceLabel: saved.sourceLabel,
+          sourceType: saved.sourceType,
+          importance: saved.importance,
+          version: saved.version,
+          conflictStatus: saved.conflictStatus,
+          memoryTable: 'personal_memories',
+        });
+      } catch {
+        // Skip invalid/blocked entry cleanly
+      }
+    }
+
+    // Save structured preferences
+    for (const pref of extracted.preferences) {
+      try {
+        const saved = await upsertUserPreference(userRecord.id, {
+          category: pref.category,
+          label: pref.label,
+          value: pref.value,
+          rationale: pref.rationale,
+          importance: pref.importance,
+          sourceType: 'auto_extracted',
+          sourceLabel: 'Learned from chat',
+          userApproved: true,
+        });
+        memoriesSaved.push({
+          id: saved.id,
+          category: 'preferences',
+          title: saved.label,
+          content: saved.value,
+          updatedAt: 'Just now',
+          updatedAtIso: saved.updatedAtIso,
+          sourceLabel: saved.sourceLabel,
+          sourceType: saved.sourceType,
+          memoryTable: 'user_preferences',
+        });
+      } catch {
+        // Skip invalid entry
+      }
+    }
+
+    // Save knowledge notes
+    for (const km of extracted.knowledge) {
+      try {
+        const saved = await createKnowledgeMemory(userRecord.id, {
+          title: km.title,
+          content: km.content,
+          knowledgeType: km.knowledgeType,
+          summary: km.summary,
+          importance: km.importance,
+          sourceType: 'auto_extracted',
+          sourceLabel: 'Saved from chat',
+        });
+        memoriesSaved.push({
+          id: saved.id,
+          category: 'reference',
+          title: saved.title,
+          content: saved.content,
+          updatedAt: 'Just now',
+          updatedAtIso: saved.updatedAtIso,
+          sourceLabel: saved.sourceLabel,
+          sourceType: saved.sourceType,
+          memoryTable: 'knowledge_memories',
+        });
+      } catch {
+        // Skip invalid entry
+      }
+    }
+
+    // Update or create independent project workspaces
+    for (const pu of extracted.projectUpdates) {
+      try {
+        const existing = snapshotForExtraction.projects.find(
+          (p) => p.name.toLowerCase() === pu.name.toLowerCase(),
+        );
+        let projectId: string;
+        if (existing) {
+          const updated = await updateProject(userRecord.id, existing.id, {
+            purpose: pu.purpose ?? existing.purpose,
+            requirements: pu.requirements ?? existing.requirements,
+            goals: pu.goals ?? existing.goals,
+            decisions: pu.decisions
+              ? existing.decisions
+                ? `${existing.decisions}\n• ${pu.decisions}`
+                : pu.decisions
+              : existing.decisions,
+            problems: pu.problems ?? existing.problems,
+            previousAttempts: pu.previousAttempts ?? existing.previousAttempts,
+            currentProgress: pu.currentProgress ?? existing.currentProgress,
+            nextSteps: pu.nextSteps ?? existing.nextSteps,
+            changeReason: 'chat_update',
+            changedBy: 'openrouter_extractor',
+          });
+          projectId = updated?.id ?? existing.id;
+        } else {
+          const created = await createProject(userRecord.id, {
+            name: pu.name,
+            purpose: pu.purpose,
+            requirements: pu.requirements,
+            goals: pu.goals,
+            decisions: pu.decisions,
+            problems: pu.problems,
+            previousAttempts: pu.previousAttempts,
+            currentProgress: pu.currentProgress,
+            nextSteps: pu.nextSteps,
+          });
+          projectId = created.id;
+        }
+
+        if (pu.currentProgress || pu.decisions) {
+          await addProjectMemoryNote(userRecord.id, projectId, {
+            title: pu.currentProgress ? 'Progress update' : 'Key decision',
+            content: pu.currentProgress || pu.decisions || '',
+            memoryType: pu.currentProgress ? 'progress' : 'decision',
+            sourceType: 'auto_extracted',
+            sourceLabel: 'Project chat update',
+          });
+        }
+        for (const taskTitle of pu.newTasks) {
+          await addProjectTask(userRecord.id, projectId, {
+            title: taskTitle,
+            status: 'pending',
+          });
+        }
+        memoriesSaved.push({
+          id: projectId,
+          category: 'projects',
+          title: pu.name,
+          content: pu.currentProgress || pu.goals || pu.purpose || 'Updated project context.',
+          updatedAt: 'Just now',
+          sourceLabel: 'Project continuity',
+          sourceType: 'auto_extracted',
+          memoryTable: 'projects',
+        });
+      } catch {
+        // Skip invalid project update
+      }
+    }
+
+    // Save temporary emotional cue (ONLY if emotionalMemoryEnabled === true)
+    if (emotionalMemoryEnabled && extracted.emotionalContext) {
+      try {
+        await recordEmotionalContextMemory(userRecord.id, {
+          conversationId: savedConversationId,
+          projectId: projectResumed?.id ?? null,
+          userEmotionCue: emotionAnalysis.userEmotion,
+          userSecondaryEmotions: emotionAnalysis.userSecondaryEmotions,
+          responseIntention: emotionAnalysis.jarvisEmotion,
+          sphereExpression: emotionAnalysis.jarvisEmotion,
+          contextSummary: extracted.emotionalContext.contextSummary,
+          supportStyle: extracted.emotionalContext.supportStyle ?? null,
+          confidence: Math.min(0.8, emotionAnalysis.confidence),
+          ttlDays: 14,
+        });
+        if (
+          extracted.emotionalContext.patternKey &&
+          extracted.emotionalContext.preferredResponseStyle
+        ) {
+          await observeEmotionalInteractionPattern(userRecord.id, {
+            patternKey: extracted.emotionalContext.patternKey,
+            observation:
+              extracted.emotionalContext.patternObservation ||
+              extracted.emotionalContext.contextSummary,
+            preferredResponseStyle: extracted.emotionalContext.preferredResponseStyle,
+            userApproved: false,
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    if (
+      userUidForCache &&
+      (memoriesSaved.length > 0 || (emotionalMemoryEnabled && Boolean(extracted.emotionalContext)))
+    ) {
+      invalidateMemorySnapshotCache(userUidForCache);
+    }
+  };
+
+  // Always run background extraction off the critical response path so both
+  // text chat and voice replies return immediately after OpenRouter completes.
+  void (async () => {
+    if (!shouldAwaitPersist && userRecord) {
+      await persistConversationTurn();
+    }
+    await runExtraction();
+  })().catch(() => {});
+
+  return {
+    ok: true,
+    text: parsed.text,
+    conversationId: savedConversationId,
+    suggestedEmotion: emotionAnalysis.jarvisEmotion,
+    emotionAnalysis,
+    source: 'openrouter',
+    model: completion.model,
+    task,
+    agent: agent.name,
+    usedFallback: completion.usedFallback,
+    usage: completion.usage,
+    memoriesUsed,
+    memoriesSaved,
+    pendingSensitiveMemories,
+    projectResumed,
+    conflictsDetected,
+    memoryStatus,
+  };
+}
